@@ -3,6 +3,8 @@ from discord.commands import slash_command,SlashCommandGroup,permissions,Option
 from discord.ext.commands.cog import Cog
 from discord.ext import commands
 from main import query,con
+from ui import icon, card, view
+import re
 import time
 from datetime import datetime, timezone, timedelta
 from discord.ext import tasks
@@ -71,17 +73,11 @@ class Next(discord.ui.Button):
             await interaction.response.send_message(f'Select duration!',ephemeral=True)
         else:
             channel = interaction.guild.get_channel(783973682137530388)
-            embed = discord.Embed(title=self.item.capitalize(),color=0xFF4242)
-            embed.add_field(name='Giveaway ends in',value=f'<t:{int(time.time()+time2)}:R> [<t:{int(time.time()+time2)}>]')
-            embed.add_field(name='Hosted by',value=f'{interaction.user.mention}',inline=True)
-            if self.role!=None:
-               embed.add_field(name='Required Role',value=f'<@&{self.role}>',inline=False)
-            if self.message!=None:
-                embed.add_field(name='Required number of messages',value=f'{self.message}',inline=False)
-            embed.set_footer(text=f'Winners: {self.winners}')
-            if self.picture!=None:
-                embed.set_image(url=self.picture.url)
-            message = await channel.send(embed=embed,view=enter(self.query,self.con))
+            details = GiveawayCard(item=self.item.capitalize(), ends=int(time.time()+time2),
+                                   host=interaction.user.id, winners=self.winners, role=self.role,
+                                   messages=self.message, tag=self.tag,
+                                   picture=self.picture.url if self.picture else None)
+            message = await channel.send(view=details.view(),allowed_mentions=discord.AllowedMentions.none())
             sql = 'INSERT INTO "gconfig" values (%s,%s,%s,%s,%s,%s)'
             val=(int(time.time())+time2,message.id,self.winners,self.message,self.tag,self.role)
             self.query.execute(sql,val)
@@ -194,68 +190,145 @@ class tag(discord.ui.Modal):
             return
         view = Continue(bstag,self.query,self.con,'enter',self,self.message_id)
         await interaction.response.send_message(f"Are you **{data['name']}**? Click Yes to enter giveaway\n*You can't change your player tag later. You will receive item in this account only.*",ephemeral=True,view=view)
+class GiveawayCard:
+    """Everything a giveaway card shows. The database keeps only the timing and the
+    requirements, so ending a giveaway reads the rest back from the posted card."""
+
+    def __init__(self, *, item, ends, host, winners, role=None, messages=None, tag="No", picture=None):
+        self.item, self.ends, self.host, self.winners = item, ends, host, winners
+        self.role, self.messages, self.tag, self.picture = role, messages, tag, picture
+
+    def container(self, *, winner_ids=None, total=None):
+        ended = winner_ids is not None
+        container = card()
+        when = f"Ended <t:{int(time.time())}:R>" if ended else f"Ends <t:{self.ends}:R> · <t:{self.ends}:f>"
+        container.add_text(f"## {icon('i_gift')} {self.item}\n-# {when}")
+        container.add_separator(divider=True)
+        if self.host:
+            container.add_text(f"{icon('i_crown')} **Hosted by** · <@{self.host}>")
+        if ended:
+            names = ", ".join(f"<@{w}>" for w in winner_ids) or "Nobody entered."
+            container.add_text(f"{icon('i_trophy')} **Winner{'s' if len(winner_ids) != 1 else ''}** · {names}")
+        else:
+            container.add_text(f"{icon('i_trophy')} **Winners** · {self.winners}")
+        if self.role:
+            container.add_text(f"{icon('i_role')} **Required role** · <@&{self.role}>")
+        if self.messages:
+            container.add_text(f"{icon('i_chat')} **Messages needed** · {self.messages}")
+        if self.tag == "Yes":
+            container.add_text(f"{icon('i_ticket')} **Brawl Stars tag** · required to enter")
+        if self.picture:
+            container.add_gallery(discord.MediaGalleryItem(self.picture))
+        container.add_separator(divider=True)
+        if ended:
+            container.add_text(f"-# {icon('i_members')} {total} participant{'' if total == 1 else 's'}")
+        else:
+            container.add_item(EnterRow())
+        return container
+
+    def view(self, **ended):
+        return view(self.container(**ended))
+
+    @classmethod
+    def read(cls, message, ends, winners, messages, tag, role):
+        texts, picture = [], None
+        def walk(components):
+            nonlocal picture
+            for c in components:
+                if isinstance(c, discord.components.TextDisplay):
+                    texts.append(c.content)
+                elif isinstance(c, discord.components.MediaGallery) and c.items and picture is None:
+                    first = c.items[0]
+                    picture = getattr(getattr(first, "media", None), "url", None) or getattr(first, "url", None)
+                walk(getattr(c, "components", None) or [])
+        walk(message.components)
+        heading = texts[0].split("\n")[0] if texts else ""
+        # "## <icon> Item": drop the markdown and the icon, keep the name.
+        item = heading.removeprefix("## ").split(" ", 1)[-1] if heading.startswith("## ") else "Giveaway"
+        host = next((int(m.group(1)) for t in texts if "Hosted by" in t
+                     for m in [re.search(r"<@(\d+)>", t)] if m), None)
+        return cls(item=item, ends=ends, host=host, winners=winners, role=role,
+                   messages=messages, tag=tag, picture=picture)
+
+
+async def enter_giveaway(interaction):
+    sql = 'SELECT * FROM "gconfig" where "message"=%s'
+    query.execute(sql,(interaction.message.id,))
+    message = query.fetchall()
+    if not message:
+        await interaction.response.send_message("This giveaway has already ended.",ephemeral=True)
+        return
+    message2=message[0][3]
+    tag2=message[0][4]
+    role = message[0][5]
+    if role!=None:
+        y=0
+        for x in interaction.user.roles:
+            if x.id==role:
+                y=1
+        if y==0:
+            await interaction.response.send_message(f"You can't enter the giveaway because you are missing <@&{role}> role.",ephemeral=True)
+            return
+    if message2!=None:
+        message2=int(message2)
+        sql = 'SELECT * FROM "gmsg" where "user"=%s and "message"=%s'
+        val=(interaction.user.id,interaction.message.id)
+        query.execute(sql,val)
+        count = query.fetchall()
+        if len(count)==0:
+            count = 0
+        else:
+            count = count[0][2]
+        if count < message2:
+            await interaction.response.send_message(f"You need to send atleast **{message2} messages** to enter the giveaway!\nYou current have **{count}** messages!",ephemeral=True)
+            return
+    sql = 'SELECT * FROM "giveaway" where "user" =%s and message=%s'
+    val=(interaction.user.id,interaction.message.id)
+    query.execute(sql,val)
+    x = query.fetchall()
+    if len(x)>0:
+        await interaction.response.send_message("You have already entered the giveaway!\nWant to remove your entry?",ephemeral=True,view=remove(query,con,interaction.message.id))
+    else:
+        #tag='No'
+        if tag2=='No':
+            sql = 'INSERT INTO "giveaway" ("user","tag","message") values (%s,%s,%s)'
+            val=(interaction.user.id,'None',interaction.message.id)
+            query.execute(sql,val)
+            con.commit()
+            await interaction.response.send_message(content="Giveaway entry confirmed!",view=None,ephemeral=True)
+        else:
+            await interaction.response.send_modal(tag(query,con,interaction.message.id,title="Enter your Brawl Stars Tag!"))
+
+
+async def giveaway_info(interaction):
+    query.execute('SELECT * FROM giveaway where message=%s',(interaction.message.id,))
+    container = card()
+    container.add_text(f"{icon('i_members')} **Participants** · {len(query.fetchall())}")
+    container.add_text(f"-# {icon('i_hourglass')} [Live timer](https://cosmicbot.web.app/?msg={interaction.message.id})")
+    await interaction.response.send_message(view=view(container),ephemeral=True)
+
+
 class enter(discord.ui.View):
-    def __init__(self,query,con):
-        self.query=query
-        self.con=con
+    """Registered at startup. Giveaways posted as embeds carry these custom_ids, so they
+    must never change; EnterRow uses the same ids for the container cards."""
+    def __init__(self,query=None,con=None):
         super().__init__(timeout=None)
 
     @discord.ui.button(label=f"Enter giveaway", style=discord.ButtonStyle.green,custom_id="Enter")
     async def enter2(self, button,interaction:discord.Interaction):
-
-        view = discord.ui.View(timeout=300)
-        sql = 'SELECT * FROM "gconfig" where "message"=%s'
-        self.query.execute(sql,(interaction.message.id,))
-        message = self.query.fetchall()
-        print(message)
-        message2=message[0][3]
-        tag2=message[0][4]
-        role = message[0][5]
-        if role!=None:
-            y=0
-            for x in interaction.user.roles:
-                if x.id==role:
-                    y=1
-            if y==0:
-                await interaction.response.send_message(f"You can't enter the giveaway because you are missing <@&{role}> role.",ephemeral=True)
-                return
-        if message2!=None:
-            message2=int(message2)
-            sql = 'SELECT * FROM "gmsg" where "user"=%s and "message"=%s'
-            val=(interaction.user.id,interaction.message.id)
-            self.query.execute(sql,val)
-            count = self.query.fetchall()
-            if len(count)==0:
-                count = 0
-            else:
-                count = count[0][2]
-            if count < message2:
-                await interaction.response.send_message(f"You need to send atleast **{message2} messages** to enter the giveaway!\nYou current have **{count}** messages!",ephemeral=True)
-                return
-        sql = 'SELECT * FROM "giveaway" where "user" =%s and message=%s'
-        val=(interaction.user.id,interaction.message.id)
-        self.query.execute(sql,val)
-        x = self.query.fetchall()
-        if len(x)>0:
-            await interaction.response.send_message("You have already entered the giveaway!\nWant to remove your entry?",ephemeral=True,view=remove(self.query,self.con,interaction.message.id))
-        else:
-            #tag='No'
-            if tag2=='No':
-                print(interaction.message.id)
-                print(interaction.original_message)
-                sql = 'INSERT INTO "giveaway" ("user","tag","message") values (%s,%s,%s)'
-                val=(interaction.user.id,'None',interaction.message.id)
-                self.query.execute(sql,val)
-                self.con.commit()
-                await interaction.response.send_message(content="Giveaway entry confirmed!",view=None,ephemeral=True)
-            else:
-                await interaction.response.send_modal(tag(self.query,self.con,interaction.message.id,title="Enter your Brawl Stars Tag!"))
+        await enter_giveaway(interaction)
     @discord.ui.button(emoji='<:info:1110747166928015461>',style=discord.ButtonStyle.blurple,custom_id="Info")
     async def info(self,button,interaction:discord.Interaction):
-        sql='SELECT * FROM giveaway where message=%s'
-        query.execute(sql,(interaction.message.id,))
-        myresult = query.fetchall()
-        await interaction.response.send_message(f"**Participants** : {len(myresult)}\nClick [here](https://cosmicbot.web.app/?msg={interaction.message.id}) for timer",ephemeral=True)
+        await giveaway_info(interaction)
+
+
+class EnterRow(discord.ui.ActionRow):
+    @discord.ui.button(label=f"Enter giveaway", style=discord.ButtonStyle.green,custom_id="Enter")
+    async def enter2(self, button,interaction:discord.Interaction):
+        await enter_giveaway(interaction)
+    @discord.ui.button(emoji='<:info:1110747166928015461>',style=discord.ButtonStyle.blurple,custom_id="Info")
+    async def info(self,button,interaction:discord.Interaction):
+        await giveaway_info(interaction)
 class giveaway(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
@@ -387,9 +460,13 @@ async def end2(bot,message_id):
     query.execute('DELETE FROM "gconfig" where "message"=%s',(message_id,))
     message = await bot.get_channel(783973682137530388).fetch_message(int(lines[1]))
     winner=lines[2]
-    embed = message.embeds[0]
-    embed:discord.Embed
-    embed.set_field_at(index=0,name='Giveaway ended:',value=embed.fields[0].value)
+    # Giveaways posted before the switch to containers still carry an embed.
+    legacy = bool(message.embeds)
+    if legacy:
+        embed = message.embeds[0]
+        embed.set_field_at(index=0,name='Giveaway ended:',value=embed.fields[0].value)
+    else:
+        details = GiveawayCard.read(message, lines[0], lines[2], lines[3], lines[4], lines[5])
     entries={}
     sql='SELECT * FROM giveaway where message=%s'
     val=(message_id,)
@@ -399,8 +476,11 @@ async def end2(bot,message_id):
         entries[x[0]]=x[1]
     total = len(entries)
     if total==0:
-        embed.add_field(name="Winners",value="Nobody entered.")
-        await message.edit(embed=embed,view=None)
+        if legacy:
+            embed.add_field(name="Winners",value="Nobody entered.")
+            await message.edit(embed=embed,view=None)
+        else:
+            await message.edit(view=details.view(winner_ids=[],total=0))
         await message.reply("Giveaway ended with no entries.")
         return
     winner = min(int(winner),total)
@@ -427,9 +507,11 @@ async def end2(bot,message_id):
             winner_text+=f'- <@{x}>\n'
         counter+=1
     winner_text+=f"\n\nTotal Participants : {total}\n*P.S. : Winners had only {round(((winner/total)*100),2)}% chance of winning*"
-    embed.add_field(name="Winners",value=winner_text2)
-    await message.edit(embed=embed,view=None)
-    message:discord.Message
+    if legacy:
+        embed.add_field(name="Winners",value=winner_text2)
+        await message.edit(embed=embed,view=None)
+    else:
+        await message.edit(view=details.view(winner_ids=winners,total=total))
     await message.reply(winner_text)
 
 def converttime(time):
