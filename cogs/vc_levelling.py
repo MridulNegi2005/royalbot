@@ -4,6 +4,7 @@ from discord.ext import commands, tasks
 from discord.ext.commands.cog import Cog
 import math
 import datetime
+import time
 import io
 import aiopg
 from PIL import Image, ImageFont, ImageDraw
@@ -23,6 +24,12 @@ STREAM_BONUS_PER_MIN = 3   # Bonus on top for streaming
 PAGE_SIZE = 10
 MEDALS = {1: "🥇", 2: "🥈", 3: "🥉"}
 
+# Sound-wave progress bar, 12 segments left to right: swN is segment N lit, sxN the same
+# segment greyed out, so the wave keeps its shape. Images are in cogs/assests/vcbar;
+# upload them as the bot's emojis under exactly these names.
+WAVE_SEGMENTS = 12
+WAVE_EMOJI = [f"{kind}{i}" for kind in ("sw", "sx") for i in range(1, WAVE_SEGMENTS + 1)]
+
 
 def vc_level_from_xp(xp):
     """Same formula as chat levelling: level = int(0.2 * sqrt(xp))"""
@@ -41,9 +48,14 @@ def level_progress(xp):
     return level, floor, ceiling, max(0.0, min(ratio, 1.0))
 
 
-def progress_bar(ratio, width=18):
-    filled = round(ratio * width)
-    return "█" * filled + "░" * (width - filled)
+def progress_bar(ratio, emojis=None):
+    # Full only at 100%, so 96% does not look like a finished level.
+    lit = min(round(ratio * WAVE_SEGMENTS), WAVE_SEGMENTS if ratio >= 1 else WAVE_SEGMENTS - 1)
+    if emojis and all(name in emojis for name in WAVE_EMOJI):
+        return "".join(emojis[f"sw{i}" if i <= lit else f"sx{i}"] for i in range(1, WAVE_SEGMENTS + 1))
+    width = 16
+    pos = min(width - 1, round(ratio * (width - 1)))
+    return "━" * pos + "●" + "─" * (width - 1 - pos)
 
 
 def human_format(num):
@@ -88,7 +100,7 @@ def plural(n, word):
 # ─── COMPONENTS V2 CARDS ────────────────────────────────────
 # No colour on the containers: an accent bar is what made the old embeds look like embeds.
 
-def vc_stats_view(user, data, rank):
+def vc_stats_view(user, data, rank, emojis=None):
     level, floor, ceiling, ratio = level_progress(data["vc_xp"])
     total = data["total_vc_time"]
 
@@ -104,7 +116,7 @@ def vc_stats_view(user, data, rank):
     container.add_separator(divider=True)
     container.add_text(
         f"**Progress to level {level + 1}**\n"
-        f"`{progress_bar(ratio)}` {ratio * 100:.0f}%\n"
+        f"{progress_bar(ratio, emojis)} {ratio * 100:.0f}%\n"
         f"-# {compact(data['vc_xp'] - floor)} / {compact(ceiling - floor)} XP · "
         f"{compact(data['vc_xp'])} XP total")
     container.add_separator(divider=True)
@@ -206,8 +218,37 @@ class VCLevelling(commands.Cog):
         # at a time across all of Discord, so one session per user is enough.
         self.active_sessions = {}
 
+        self.wave = {}
+        self._wave_checked = 0.0
+
         # Start the XP loop (pool + table creation happens in before_xp_tick)
         self.xp_tick_loop.start()
+
+    async def _wave_emojis(self):
+        """sw1..sw12 and sx1..sx12 by name: the bot's own emojis first, then any server's.
+
+        Rechecked at most once a minute until all 24 exist, so uploading them takes
+        effect without a restart and a half-finished upload falls back to the text bar."""
+        if len(self.wave) == len(WAVE_EMOJI):
+            return self.wave
+        now = time.monotonic()
+        if now - self._wave_checked < 60:
+            return self.wave
+        self._wave_checked = now
+        found = {}
+        try:
+            for emoji in await self.bot.fetch_emojis():
+                if emoji.name in WAVE_EMOJI:
+                    found.setdefault(emoji.name, str(emoji))
+        except discord.HTTPException as e:
+            print(f"[vc_levelling] could not list the bot's emojis: {e}")
+        for emoji in self.bot.emojis:
+            if emoji.name in WAVE_EMOJI:
+                found.setdefault(emoji.name, str(emoji))
+        self.wave = found
+        if len(found) == len(WAVE_EMOJI):
+            print("[vc_levelling] sound-wave bar emojis found.")
+        return found
 
     # ─── DATABASE HELPERS (aiopg) ────────────────────────────
 
@@ -644,7 +685,7 @@ class VCLevelling(commands.Cog):
             return
 
         rank = await self._rank_of(data["vc_xp"])
-        await ctx.send_followup(view=vc_stats_view(user, data, rank))
+        await ctx.send_followup(view=vc_stats_view(user, data, rank, await self._wave_emojis()))
 
     @slash_command(description="View VC XP leaderboard!")
     async def vcleaderboard(self, ctx):
