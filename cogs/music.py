@@ -6,6 +6,7 @@ import re
 import time
 import os
 import wavelink
+from ui import icon, card, view
 
 
 # ─── Spotify URL regex (used to detect Spotify links) ─────
@@ -382,6 +383,67 @@ class NowPlayingView(discord.ui.DesignerView):
         self.add_item(build_now_playing_container(player))
 
 
+# ─── Queue and history cards ──────────────────────────────
+
+QUEUE_PAGE = 10
+
+
+def song_line(number, song):
+    # A display name, not a mention: mentions inside a container would ping the requester.
+    who = f" · {song.requester.display_name}" if song.requester else ""
+    return f"`{number:>2}` **{discord.utils.escape_markdown(song.title[:80])}**{who}"
+
+
+def queue_view(player, page, owner):
+    songs = player.queue_list
+    pages = max(1, -(-len(songs) // QUEUE_PAGE))
+    page = max(0, min(page, pages - 1))
+    container = card()
+    container.add_text(f"## {icon('i_queue')} Queue\n-# {len(songs)} song{'' if len(songs) == 1 else 's'} up next")
+    if player.current_song:
+        container.add_separator(divider=True)
+        container.add_text(f"{icon('i_music')} **Now playing** · "
+                           f"{discord.utils.escape_markdown(player.current_song.title[:80])}")
+    container.add_separator(divider=True)
+    start = page * QUEUE_PAGE
+    container.add_text("\n".join(song_line(start + i + 1, s) for i, s in enumerate(songs[start:start + QUEUE_PAGE])))
+    if pages > 1:
+        container.add_separator(divider=True)
+        container.add_text(f"-# Page {page + 1} of {pages}")
+        container.add_item(QueueControls(owner, page, pages))
+    return view(container, timeout=300)
+
+
+class QueueControls(discord.ui.ActionRow):
+    def __init__(self, owner, page, pages):
+        super().__init__()
+        self.owner = owner
+        self.page = page
+        self.back.disabled = page == 0
+        self.forward.disabled = page >= pages - 1
+
+    async def _turn(self, interaction, page):
+        if interaction.user.id != self.owner:
+            await interaction.response.send_message("Run /queue yourself to page through it.", ephemeral=True)
+            return
+        # Re-read the live queue: songs may have played or been added since.
+        player = _get_cosmic_player(interaction.guild)
+        if not player or not player.queue_list:
+            container = card()
+            container.add_text(f"{icon('i_queue')} The queue is empty now.")
+            await interaction.response.edit_message(view=view(container))
+            return
+        await interaction.response.edit_message(view=queue_view(player, page, self.owner))
+
+    @discord.ui.button(emoji="◀", style=discord.ButtonStyle.secondary)
+    async def back(self, button, interaction):
+        await self._turn(interaction, self.page - 1)
+
+    @discord.ui.button(emoji="▶", style=discord.ButtonStyle.secondary)
+    async def forward(self, button, interaction):
+        await self._turn(interaction, self.page + 1)
+
+
 # ─── Music Cog ────────────────────────────────────────────
 
 class Music(commands.Cog, name="Music"):
@@ -502,7 +564,7 @@ class Music(commands.Cog, name="Music"):
         first_played = await player.add_and_play(songs)
 
         if first_played:
-            msg = await ctx.send_followup(view=NowPlayingView(player))
+            msg = await ctx.send_followup(view=NowPlayingView(player), allowed_mentions=discord.AllowedMentions.none())
             player.attach_now_playing(msg)
 
             if len(songs) > 1:
@@ -550,7 +612,7 @@ class Music(commands.Cog, name="Music"):
             await ctx.respond("No song is being played currently!")
             return
 
-        await ctx.respond(view=NowPlayingView(player))
+        await ctx.respond(view=NowPlayingView(player), allowed_mentions=discord.AllowedMentions.none())
         player.attach_now_playing(await ctx.interaction.original_response())
 
     # ─── Skip ─────────────────────────────────────────────
@@ -584,26 +646,7 @@ class Music(commands.Cog, name="Music"):
             await ctx.respond("Queue is Empty")
             return
 
-        pages = []
-        items_per_page = 10
-        for i in range(0, len(player.queue_list), items_per_page):
-            chunk = player.queue_list[i:i + items_per_page]
-            desc = "\n".join(
-                f"**{i + j + 1}.** {s.title} — {s.requester.mention if s.requester else 'Unknown'}"
-                for j, s in enumerate(chunk)
-            )
-            embed = discord.Embed(
-                title="Queue",
-                description=f"Now Playing: **{player.current_song.title}**\n\n{desc}" if player.current_song else desc,
-                color=0x2b2d31
-            )
-            embed.set_footer(text=f"Page {i // items_per_page + 1}/{(len(player.queue_list) - 1) // items_per_page + 1} | {len(player.queue_list)} song(s)")
-            pages.append(embed)
-
-        if len(pages) == 1:
-            await ctx.respond(embed=pages[0])
-        else:
-            await ctx.respond(embed=pages[0])
+        await ctx.respond(view=queue_view(player, 0, ctx.author.id))
 
     # ─── History ──────────────────────────────────────────
 
@@ -614,18 +657,12 @@ class Music(commands.Cog, name="Music"):
             await ctx.respond("No history yet!")
             return
 
-        recent = player.history[-10:]
-        desc = "\n".join(
-            f"**{i + 1}.** {s.title} — {s.requester.mention if s.requester else 'Unknown'}"
-            for i, s in enumerate(reversed(recent))
-        )
-        embed = discord.Embed(
-            title="Song History",
-            description=desc,
-            color=0x2b2d31
-        )
-        embed.set_footer(text=f"Showing last {len(recent)} song(s)")
-        await ctx.respond(embed=embed)
+        recent = list(reversed(player.history[-10:]))
+        container = card()
+        container.add_text(f"## {icon('i_history')} Recently played\n-# The last {len(recent)} song{'' if len(recent) == 1 else 's'}")
+        container.add_separator(divider=True)
+        container.add_text("\n".join(song_line(i + 1, s) for i, s in enumerate(recent)))
+        await ctx.respond(view=view(container))
 
     # ─── Delete ───────────────────────────────────────────
 
@@ -735,21 +772,19 @@ class Music(commands.Cog, name="Music"):
             await ctx.respond(f"{member.display_name} is not listening to Spotify.")
             return
 
-        embed = discord.Embed(
-            title=spotify_result.title,
-            description=f"by **{', '.join(spotify_result.artists)}**",
-            color=0x1DB954,
-        )
-        embed.set_thumbnail(url=spotify_result.album_cover_url)
-        embed.add_field(name="Album", value=spotify_result.album, inline=True)
-
         duration = spotify_result.duration
-        minutes = duration.seconds // 60
-        seconds = duration.seconds % 60
-        embed.add_field(name="Duration", value=f"{minutes}:{seconds:02d}", inline=True)
-
-        embed.set_footer(text=f"Listening by {member.display_name}", icon_url=member.display_avatar.url)
-        await ctx.respond(embed=embed)
+        container = card()
+        container.add_section(
+            discord.ui.TextDisplay(
+                f"## {icon('i_music')} {discord.utils.escape_markdown(spotify_result.title)}\n"
+                f"-# by {discord.utils.escape_markdown(', '.join(spotify_result.artists))}"),
+            accessory=discord.ui.Thumbnail(spotify_result.album_cover_url))
+        container.add_separator(divider=True)
+        container.add_text(f"{icon('i_image')} **Album** · {discord.utils.escape_markdown(spotify_result.album)}")
+        container.add_text(f"{icon('vc_time')} **Length** · {duration.seconds // 60}:{duration.seconds % 60:02d}")
+        container.add_separator(divider=True)
+        container.add_text(f"-# {icon('i_user')} {member.display_name} is listening on Spotify")
+        await ctx.respond(view=view(container))
 
     # ─── Before Invoke Checks ─────────────────────────────
 
