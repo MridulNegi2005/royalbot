@@ -4,9 +4,7 @@ from discord.ext import commands, tasks
 from discord.ext.commands.cog import Cog
 import math
 import datetime
-import asyncio
 import io
-import ast
 import aiopg
 from PIL import Image, ImageFont, ImageDraw
 from easy_pil import Editor, Canvas, load_image_async
@@ -22,7 +20,8 @@ BASE_XP_PER_MIN = 2        # Just sitting in VC (muted)
 MIC_XP_PER_MIN = 5         # Mic unmuted (replaces base)
 STREAM_BONUS_PER_MIN = 3   # Bonus on top for streaming
 
-GUILD_ID = 767591734841835540
+PAGE_SIZE = 10
+MEDALS = {1: "🥇", 2: "🥈", 3: "🥉"}
 
 
 def vc_level_from_xp(xp):
@@ -35,6 +34,18 @@ def xp_for_level(level):
     return int((level / 0.2) ** 2)
 
 
+def level_progress(xp):
+    level = vc_level_from_xp(xp)
+    floor, ceiling = xp_for_level(level), xp_for_level(level + 1)
+    ratio = (xp - floor) / (ceiling - floor) if ceiling > floor else 0.0
+    return level, floor, ceiling, max(0.0, min(ratio, 1.0))
+
+
+def progress_bar(ratio, width=18):
+    filled = round(ratio * width)
+    return "█" * filled + "░" * (width - filled)
+
+
 def human_format(num):
     num = float('{:.4g}'.format(num))
     magnitude = 0
@@ -42,6 +53,16 @@ def human_format(num):
         magnitude += 1
         num /= 1000.0
     return '{}{}'.format('{:f}'.format(num).rstrip('0').rstrip('.'), ['', ' K', ' M', ' B', ' T'][magnitude])
+
+
+def compact(num):
+    if abs(num) < 1000:
+        return str(int(num))
+    for suffix in ("K", "M", "B"):
+        num /= 1000
+        # Round before deciding, or 999,999 prints as 1000K instead of 1M.
+        if abs(round(num, 1)) < 1000 or suffix == "B":
+            return f"{num:.1f}".rstrip("0").rstrip(".") + suffix
 
 
 def format_duration(seconds):
@@ -60,16 +81,129 @@ def format_duration(seconds):
     return f"{mins}m"
 
 
+def plural(n, word):
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
+# ─── COMPONENTS V2 CARDS ────────────────────────────────────
+# No colour on the containers: an accent bar is what made the old embeds look like embeds.
+
+def vc_stats_view(user, data, rank):
+    level, floor, ceiling, ratio = level_progress(data["vc_xp"])
+    total = data["total_vc_time"]
+
+    def share(part):
+        return f" · {part / total * 100:.0f}%" if total else ""
+
+    container = discord.ui.Container()
+    container.add_item(discord.ui.Section(
+        discord.ui.TextDisplay(
+            f"## {discord.utils.escape_markdown(user.display_name)}\n"
+            f"-# Voice level {level} · #{rank} across every server"),
+        accessory=discord.ui.Thumbnail(user.display_avatar.url)))
+    container.add_separator(divider=True)
+    container.add_text(
+        f"**Progress to level {level + 1}**\n"
+        f"`{progress_bar(ratio)}` {ratio * 100:.0f}%\n"
+        f"-# {compact(data['vc_xp'] - floor)} / {compact(ceiling - floor)} XP · "
+        f"{compact(data['vc_xp'])} XP total")
+    container.add_separator(divider=True)
+    container.add_text(
+        f"⏱️ **Time in voice** · {format_duration(total)}\n"
+        f"🎤 **Mic on** · {format_duration(data['total_mic_time'])}{share(data['total_mic_time'])}\n"
+        f"📺 **Streaming** · {format_duration(data['total_stream_time'])}{share(data['total_stream_time'])}\n"
+        f"📊 **Sessions** · {data['total_sessions']}")
+    container.add_separator(divider=True)
+    container.add_text(
+        f"🔥 **Streak** · {plural(data['current_streak'], 'day')}"
+        f" · best {plural(data['longest_streak'], 'day')}")
+
+    view = discord.ui.DesignerView(timeout=None)
+    view.add_item(container)
+    return view
+
+
+class VcBoard:
+    def __init__(self, rows, owner_id, resolve):
+        self.rows = rows
+        self.owner_id = owner_id
+        self.resolve = resolve
+        self.owner_rank = next((i + 1 for i, (uid, _) in enumerate(rows) if uid == owner_id), 0)
+        self.pages = max(1, math.ceil(len(rows) / PAGE_SIZE))
+
+    def lines(self, page):
+        start = page * PAGE_SIZE
+        out = []
+        for rank, (uid, xp) in enumerate(self.rows[start:start + PAGE_SIZE], start=start + 1):
+            badge = MEDALS.get(rank, f"`{rank:>2}`")
+            you = " · you" if uid == self.owner_id else ""
+            out.append(f"{badge} **{self.resolve(uid)}**{you}\n"
+                       f"-# Level {vc_level_from_xp(xp)} · {compact(xp)} XP")
+        return out
+
+
+class VcBoardControls(discord.ui.ActionRow):
+    def __init__(self, board, page):
+        super().__init__()
+        self.board = board
+        self.page = page
+        last = board.pages - 1
+        self.first_btn.disabled = self.back_btn.disabled = page == 0
+        self.next_btn.disabled = self.last_btn.disabled = page >= last
+
+    async def _turn(self, interaction, page):
+        if interaction.user.id != self.board.owner_id:
+            await interaction.response.send_message("Run /vcleaderboard yourself to page through it.", ephemeral=True)
+            return
+        await interaction.response.edit_message(view=VcBoardView(self.board, page))
+
+    @discord.ui.button(emoji="⏮", style=discord.ButtonStyle.secondary)
+    async def first_btn(self, button, interaction):
+        await self._turn(interaction, 0)
+
+    @discord.ui.button(emoji="◀", style=discord.ButtonStyle.secondary)
+    async def back_btn(self, button, interaction):
+        await self._turn(interaction, self.page - 1)
+
+    @discord.ui.button(emoji="▶", style=discord.ButtonStyle.secondary)
+    async def next_btn(self, button, interaction):
+        await self._turn(interaction, self.page + 1)
+
+    @discord.ui.button(emoji="⏭", style=discord.ButtonStyle.secondary)
+    async def last_btn(self, button, interaction):
+        await self._turn(interaction, self.board.pages - 1)
+
+
+class VcBoardView(discord.ui.DesignerView):
+    def __init__(self, board, page=0):
+        super().__init__(timeout=300)
+        page = max(0, min(page, board.pages - 1))
+        container = discord.ui.Container()
+        container.add_text("## 🎙️ Voice Leaderboard\n-# Time in voice counts from every server the bot is in")
+        container.add_separator(divider=True)
+        container.add_text("\n".join(board.lines(page)))
+        container.add_separator(divider=True)
+        footer = f"-# Page {page + 1} of {board.pages}"
+        if board.owner_rank:
+            footer += f" · your rank #{board.owner_rank}"
+        container.add_text(footer)
+        if board.pages > 1:
+            container.add_item(VcBoardControls(board, page))
+        self.add_item(container)
+
+
 class VCLevelling(commands.Cog):
-    """Voice Chat levelling system — tracks VC time, mic usage, streaming, and awards XP."""
+    """Voice Chat levelling system — tracks VC time, mic usage, streaming, and awards XP.
+
+    XP is per user, not per server: the table is keyed on user_id alone, so time in
+    voice anywhere the bot is present adds to the same total."""
 
     def __init__(self, bot):
         self.bot = bot
         self.pool = None  # aiopg connection pool, created async in before_xp_tick
 
-        # In-memory tracking for active VC sessions
-        # {user_id: {"joined_at": datetime, "mic_on": bool, "streaming": bool,
-        #            "last_tick": datetime, "mic_on_since": datetime|None, "streaming_since": datetime|None}}
+        # {user_id: session dict from _new_session}. A user is in one voice channel
+        # at a time across all of Discord, so one session per user is enough.
         self.active_sessions = {}
 
         # Start the XP loop (pool + table creation happens in before_xp_tick)
@@ -159,118 +293,165 @@ class VCLevelling(commands.Cog):
             }
         return None
 
+    async def _rank_of(self, xp):
+        row = await self._db_fetchone('SELECT COUNT(*) + 1 FROM vc_levelling WHERE vc_xp > %s', (xp,))
+        return row[0] if row else 1
+
     async def _update_streak(self, user_id):
-        """Update the streak for a user based on today's date."""
+        """Update the streak for a user based on today's date, in one statement."""
         today = datetime.date.today()
-        data = await self._get_user_data(user_id)
-
-        if data is None:
-            return
-
-        last_date = data["last_vc_date"]
-        current_streak = data["current_streak"]
-        longest_streak = data["longest_streak"]
-
-        if last_date is None:
-            current_streak = 1
-        elif last_date == today:
-            return
-        elif last_date == today - datetime.timedelta(days=1):
-            current_streak += 1
-        else:
-            current_streak = 1
-
-        if current_streak > longest_streak:
-            longest_streak = current_streak
-
+        new_streak = """CASE
+                    WHEN last_vc_date = %(today)s THEN current_streak
+                    WHEN last_vc_date = %(yesterday)s THEN current_streak + 1
+                    ELSE 1 END"""
         await self._db_execute(
-            'UPDATE vc_levelling SET current_streak = %s, longest_streak = %s, last_vc_date = %s WHERE user_id = %s',
-            (current_streak, longest_streak, today, user_id)
-        )
+            f"""UPDATE vc_levelling SET
+                current_streak = {new_streak},
+                longest_streak = GREATEST(longest_streak, {new_streak}),
+                last_vc_date = %(today)s
+            WHERE user_id = %(uid)s""",
+            {"today": today, "yesterday": today - datetime.timedelta(days=1), "uid": user_id})
+
+    # ─── SESSIONS ─────────────────────────────────────────────
+
+    @staticmethod
+    def _new_session(voice_state, now):
+        mic = not (voice_state.self_mute or voice_state.mute)
+        return {
+            "guild_id": voice_state.channel.guild.id,
+            "joined_at": now,
+            "last_tick": now,
+            "mic_on": mic,
+            "mic_on_since": now if mic else None,
+            "streaming": bool(voice_state.self_stream),
+            "streaming_since": now if voice_state.self_stream else None,
+            "xp_carry": 0.0,
+        }
+
+    async def _start_session(self, member, voice_state, now, count_session):
+        await self._db_execute(
+            'INSERT INTO vc_levelling (user_id, total_sessions) VALUES (%s, %s) '
+            'ON CONFLICT (user_id) DO UPDATE SET total_sessions = vc_levelling.total_sessions + EXCLUDED.total_sessions',
+            (member.id, 1 if count_session else 0))
+        old = self.active_sessions.get(member.id)
+        self.active_sessions[member.id] = self._new_session(voice_state, now)
+        if old is not None:
+            # Joined a call in another server before that server's leave event arrived.
+            await self._settle(member.id, old, now)
+        if count_session:
+            await self._update_streak(member.id)
+
+    async def _settle(self, user_id, session, now, member=None, voice_state=None):
+        """Credit everything since the last settle in one UPDATE.
+
+        The session clocks move forward before the first await, so a leave event
+        landing while the minute tick is mid-write cannot credit the same seconds twice.
+        Clocks advance by whole credited seconds rather than jumping to now, and XP
+        keeps its fraction, so nothing is lost to rounding: a 59.9 second tick used to
+        pay 1 XP instead of 2 at the base rate."""
+        elapsed = int((now - session["last_tick"]).total_seconds())
+        if elapsed <= 0:
+            return
+        session["last_tick"] += datetime.timedelta(seconds=elapsed)
+
+        mic_secs = 0
+        if session["mic_on"] and session["mic_on_since"]:
+            mic_secs = max(0, int((now - session["mic_on_since"]).total_seconds()))
+            session["mic_on_since"] += datetime.timedelta(seconds=mic_secs)
+
+        stream_secs = 0
+        if session["streaming"] and session["streaming_since"]:
+            stream_secs = max(0, int((now - session["streaming_since"]).total_seconds()))
+            session["streaming_since"] += datetime.timedelta(seconds=stream_secs)
+
+        xp = 0
+        if member is not None and self._is_eligible(member, voice_state):
+            rate = MIC_XP_PER_MIN if session["mic_on"] else BASE_XP_PER_MIN
+            if session["streaming"]:
+                rate += STREAM_BONUS_PER_MIN
+            exact = rate * elapsed / 60 + session["xp_carry"]
+            xp = int(exact)
+            session["xp_carry"] = exact - xp
+
+        row = await self._db_fetchone(
+            'UPDATE vc_levelling SET total_vc_time = total_vc_time + %s, '
+            'total_mic_time = total_mic_time + %s, total_stream_time = total_stream_time + %s, '
+            'vc_xp = vc_xp + %s WHERE user_id = %s RETURNING vc_xp',
+            (elapsed, mic_secs, stream_secs, xp, user_id))
+
+        if row and xp and member is not None:
+            level_after = vc_level_from_xp(row[0])
+            if level_after > vc_level_from_xp(row[0] - xp):
+                await self._announce_level(member, level_after)
+
+    async def _announce_level(self, member, level):
+        guild = member.guild
+        channel = guild.system_channel
+        if channel is None:
+            channel = next((ch for ch in guild.text_channels
+                            if ch.permissions_for(guild.me).send_messages), None)
+        if channel is None:
+            return
+        try:
+            await channel.send(f"Congratulations {member.mention}, you just reached VC level {level}!",
+                               delete_after=None if level % 5 == 0 else 60)
+        except discord.HTTPException:
+            pass
 
     # ─── VOICE STATE LISTENER ─────────────────────────────────
 
     @Cog.listener("on_voice_state_update")
     async def on_voice_state_update(self, member, before, after):
-        """Track when users join/leave VC, mute/unmute, start/stop streaming."""
+        """Track joins, leaves, mute and stream changes in every server the bot is in."""
         if member.bot:
-            return
-        if member.guild.id != GUILD_ID:
             return
 
         now = datetime.datetime.utcnow()
+        session = self.active_sessions.get(member.id)
 
-        # User joined a voice channel
-        if before.channel is None and after.channel is not None:
-            self.active_sessions[member.id] = {
-                "joined_at": now,
-                "last_tick": now,
-                "mic_on": not (after.self_mute or after.mute),
-                "mic_on_since": now if not (after.self_mute or after.mute) else None,
-                "streaming": after.self_stream,
-                "streaming_since": now if after.self_stream else None,
-            }
-            # Ensure user exists in DB
-            data = await self._get_user_data(member.id)
-            if data is None:
-                await self._db_execute(
-                    'INSERT INTO vc_levelling (user_id, vc_xp, total_vc_time, total_mic_time, total_stream_time, total_sessions, current_streak, longest_streak, last_vc_date) VALUES (%s, 0, 0, 0, 0, 1, 0, 0, NULL)',
-                    (member.id,)
-                )
-            else:
-                await self._db_execute(
-                    'UPDATE vc_levelling SET total_sessions = total_sessions + 1 WHERE user_id = %s',
-                    (member.id,)
-                )
-            # Update streak
-            await self._update_streak(member.id)
-            return
-
-        # User left voice channel
-        if before.channel is not None and after.channel is None:
-            if member.id in self.active_sessions:
-                # Final tick before removing
-                await self._process_user_tick(member, now)
+        # Left voice. Moving from one server's call to another's fires a leave in the old
+        # server and a join in the new one in either order, so a leave only ends the
+        # session if it belongs to the server that sent it.
+        if after.channel is None:
+            if session is not None and session["guild_id"] == member.guild.id:
                 del self.active_sessions[member.id]
+                await self._settle(member.id, session, now)
             return
 
-        # User changed state within VC (mute/unmute/stream)
-        if member.id in self.active_sessions:
-            session = self.active_sessions[member.id]
-            mic_now_on = not (after.self_mute or after.mute)
-            stream_now_on = after.self_stream
+        # Joined, joined in another server, or a join the bot missed while reconnecting.
+        if session is None or session["guild_id"] != member.guild.id:
+            await self._start_session(member, after, now, count_session=before.channel is None)
+            return
 
-            # Mic state changed
-            if session["mic_on"] and not mic_now_on:
-                # Mic turned off — flush remaining mic time since last tick
-                if session["mic_on_since"]:
-                    mic_secs = int((now - session["mic_on_since"]).total_seconds())
-                    if mic_secs > 0:
-                        await self._db_execute(
-                            'UPDATE vc_levelling SET total_mic_time = total_mic_time + %s WHERE user_id = %s',
-                            (mic_secs, member.id)
-                        )
-                session["mic_on_since"] = None
-            elif not session["mic_on"] and mic_now_on:
-                # Mic turned on
-                session["mic_on_since"] = now
-            session["mic_on"] = mic_now_on
+        # Same server: mute, deafen, stream, or a move to another channel.
+        mic_now_on = not (after.self_mute or after.mute)
+        stream_now_on = after.self_stream
 
-            # Stream state changed
-            if session["streaming"] and not stream_now_on:
-                # Stream stopped — flush remaining stream time since last tick
-                if session["streaming_since"]:
-                    stream_secs = int((now - session["streaming_since"]).total_seconds())
-                    if stream_secs > 0:
-                        await self._db_execute(
-                            'UPDATE vc_levelling SET total_stream_time = total_stream_time + %s WHERE user_id = %s',
-                            (stream_secs, member.id)
-                        )
-                session["streaming_since"] = None
-            elif not session["streaming"] and stream_now_on:
-                # Stream started
-                session["streaming_since"] = now
-            session["streaming"] = stream_now_on
+        if session["mic_on"] and not mic_now_on:
+            if session["mic_on_since"]:
+                mic_secs = int((now - session["mic_on_since"]).total_seconds())
+                if mic_secs > 0:
+                    await self._db_execute(
+                        'UPDATE vc_levelling SET total_mic_time = total_mic_time + %s WHERE user_id = %s',
+                        (mic_secs, member.id)
+                    )
+            session["mic_on_since"] = None
+        elif not session["mic_on"] and mic_now_on:
+            session["mic_on_since"] = now
+        session["mic_on"] = mic_now_on
+
+        if session["streaming"] and not stream_now_on:
+            if session["streaming_since"]:
+                stream_secs = int((now - session["streaming_since"]).total_seconds())
+                if stream_secs > 0:
+                    await self._db_execute(
+                        'UPDATE vc_levelling SET total_stream_time = total_stream_time + %s WHERE user_id = %s',
+                        (stream_secs, member.id)
+                    )
+            session["streaming_since"] = None
+        elif not session["streaming"] and stream_now_on:
+            session["streaming_since"] = now
+        session["streaming"] = stream_now_on
 
     # ─── BACKGROUND XP TASK ──────────────────────────────────
 
@@ -278,17 +459,17 @@ class VCLevelling(commands.Cog):
     async def xp_tick_loop(self):
         """Every 60 seconds, award XP to eligible users in VC."""
         now = datetime.datetime.utcnow()
-        guild = self.bot.get_guild(GUILD_ID)
-        if guild is None:
-            return
-
-        for member_id in list(self.active_sessions.keys()):
-            member = guild.get_member(member_id)
-            if member is None:
-                # Member left or unavailable
-                self.active_sessions.pop(member_id, None)
+        for user_id, session in list(self.active_sessions.items()):
+            guild = self.bot.get_guild(session["guild_id"])
+            member = guild.get_member(user_id) if guild else None
+            voice = member.voice if member else None
+            if voice is None or voice.channel is None:
+                # The leave event never arrived, e.g. across a gateway reconnect. The old
+                # loop kept adding voice time for people who were no longer in a call.
+                if self.active_sessions.get(user_id) is session:
+                    del self.active_sessions[user_id]
                 continue
-            await self._process_user_tick(member, now)
+            await self._settle(user_id, session, now, member, voice)
 
     @xp_tick_loop.error
     async def xp_tick_error(self, error):
@@ -300,121 +481,22 @@ class VCLevelling(commands.Cog):
     @xp_tick_loop.before_loop
     async def before_xp_tick(self):
         await self.bot.wait_until_ready()
-        # Create the pool and ensure table exists
         await self._ensure_pool()
         await self._ensure_table()
-        # On startup, populate active_sessions from current VC members
-        guild = self.bot.get_guild(GUILD_ID)
-        if guild is None:
-            return
+        # Pick up everyone already in a call, in every server.
         now = datetime.datetime.utcnow()
-        for vc in guild.voice_channels:
-            for member in vc.members:
-                if member.bot:
-                    continue
-                vs = member.voice
-                if vs and vs.channel:
-                    self.active_sessions[member.id] = {
-                        "joined_at": now,
-                        "last_tick": now,
-                        "mic_on": not (vs.self_mute or vs.mute),
-                        "mic_on_since": now if not (vs.self_mute or vs.mute) else None,
-                        "streaming": vs.self_stream,
-                        "streaming_since": now if vs.self_stream else None,
-                    }
-                    # Ensure user exists in DB
-                    data = await self._get_user_data(member.id)
-                    if data is None:
-                        await self._db_execute(
-                            'INSERT INTO vc_levelling (user_id, vc_xp, total_vc_time, total_mic_time, total_stream_time, total_sessions, current_streak, longest_streak, last_vc_date) VALUES (%s, 0, 0, 0, 0, 0, 0, 0, NULL)',
-                            (member.id,)
-                        )
-
-    async def _process_user_tick(self, member, now):
-        """Process a single user's XP tick."""
-        session = self.active_sessions.get(member.id)
-        if session is None:
-            return
-
-        vs = member.voice
-        elapsed_secs = int((now - session["last_tick"]).total_seconds())
-        if elapsed_secs <= 0:
-            return
-
-        # Update total VC time regardless of eligibility
-        await self._db_execute(
-            'UPDATE vc_levelling SET total_vc_time = total_vc_time + %s WHERE user_id = %s',
-            (elapsed_secs, member.id)
-        )
-
-        # Track mic on time separately (incremental every tick)
-        if session["mic_on"] and session["mic_on_since"]:
-            mic_elapsed = int((now - session["mic_on_since"]).total_seconds())
-            if mic_elapsed > 0:
-                await self._db_execute(
-                    'UPDATE vc_levelling SET total_mic_time = total_mic_time + %s WHERE user_id = %s',
-                    (mic_elapsed, member.id)
-                )
-            session["mic_on_since"] = now  # Reset reference point
-
-        # Track stream time separately (incremental every tick)
-        if session["streaming"] and session["streaming_since"]:
-            stream_elapsed = int((now - session["streaming_since"]).total_seconds())
-            if stream_elapsed > 0:
-                await self._db_execute(
-                    'UPDATE vc_levelling SET total_stream_time = total_stream_time + %s WHERE user_id = %s',
-                    (stream_elapsed, member.id)
-                )
-            session["streaming_since"] = now  # Reset reference point
-
-        # Check eligibility for XP
-        eligible = self._is_eligible(member, vs)
-        xp_earned = 0
-
-        if eligible:
-            elapsed_mins = elapsed_secs / 60.0
-
-            # Base or mic XP
-            if session["mic_on"]:
-                xp_earned += MIC_XP_PER_MIN * elapsed_mins
-            else:
-                xp_earned += BASE_XP_PER_MIN * elapsed_mins
-
-            # Stream bonus
-            if session["streaming"]:
-                xp_earned += STREAM_BONUS_PER_MIN * elapsed_mins
-
-            xp_earned = int(xp_earned)
-
-            if xp_earned > 0:
-                # Get current XP for level-up check
-                data = await self._get_user_data(member.id)
-                old_xp = data["vc_xp"] if data else 0
-                new_xp = old_xp + xp_earned
-                level_before = vc_level_from_xp(old_xp)
-                level_after = vc_level_from_xp(new_xp)
-
-                await self._db_execute(
-                    'UPDATE vc_levelling SET vc_xp = vc_xp + %s WHERE user_id = %s',
-                    (xp_earned, member.id)
-                )
-
-                # Level up announcement (same style as chat levelling)
-                if level_after > level_before and vs and vs.channel:
-                    try:
-                        announce_channel = member.guild.system_channel
-                        if announce_channel is None:
-                            for ch in member.guild.text_channels:
-                                if ch.permissions_for(member.guild.me).send_messages:
-                                    announce_channel = ch
-                                    break
-                        if announce_channel:
-                            del_after = None if level_after % 5 == 0 else 60
-                            await announce_channel.send(f"Congratulations {member.mention}, you just reached VC level {level_after}!", delete_after=del_after)
-                    except Exception:
-                        pass
-
-        session["last_tick"] = now
+        for guild in self.bot.guilds:
+            for channel in guild.voice_channels + guild.stage_channels:
+                for member in channel.members:
+                    voice = member.voice
+                    if member.bot or voice is None or voice.channel is None:
+                        continue
+                    if member.id in self.active_sessions:
+                        continue
+                    self.active_sessions[member.id] = self._new_session(voice, now)
+                    await self._db_execute(
+                        'INSERT INTO vc_levelling (user_id) VALUES (%s) ON CONFLICT (user_id) DO NOTHING',
+                        (member.id,))
 
     # ─── RANK CARD GENERATOR ──────────────────────────────────
 
@@ -541,32 +623,13 @@ class VCLevelling(commands.Cog):
             return
 
         xp = data["vc_xp"]
-        level = vc_level_from_xp(xp)
-
-        # Calculate progress (same formula as levelling.py)
-        if level == 0:
-            percentage = (xp / 75) * 100
-            interval_1 = 0
-            interval_2 = (int((level + 1) * 5) ** 2)
-        else:
-            xp_diff = (int((level + 1) * 5) ** 2) - (int((level) / 0.2) ** 2)
-            interval_1 = (int((level) * 5) ** 2)
-            interval_2 = (int((level + 1) / 0.2) ** 2)
-            percentage = ((xp - interval_1) / xp_diff) * 100
-
-        # Get rank
-        all_users = await self._db_fetchall('SELECT user_id FROM vc_levelling ORDER BY vc_xp DESC')
-        rank = 1
-        for row in all_users:
-            if row[0] == user.id:
-                break
-            rank += 1
-
-        # Get user theme from chat levelling table
+        # The old level 0 branch divided by 75 while the next level sits at 25 XP,
+        # so a new user's bar never got past a third.
+        level, _, interval_2, ratio = level_progress(xp)
+        rank = await self._rank_of(xp)
         theme, overlay_option = await self._get_user_theme(user.id)
 
-        # Generate rank card image
-        file = await self._generate_vc_level_card(user, xp, level, rank, percentage, interval_2, theme, overlay_option)
+        file = await self._generate_vc_level_card(user, xp, level, rank, ratio * 100, interval_2, theme, overlay_option)
         await ctx.send_followup(file=file)
 
     @slash_command(description="View detailed VC stats!")
@@ -580,165 +643,28 @@ class VCLevelling(commands.Cog):
             await ctx.send_followup(f"{user.mention} hasn't spent any time in VC yet!")
             return
 
-        xp = data["vc_xp"]
-        level = vc_level_from_xp(xp)
-
-        embed = discord.Embed(
-            title=f"🎧 VC Stats — {user.display_name}",
-            color=discord.Color.blue()
-        )
-        embed.set_thumbnail(url=user.display_avatar.url)
-
-        # Level & XP
-        embed.add_field(name="🏅 VC Level", value=f"**{level}**", inline=True)
-        embed.add_field(name="✨ Total XP", value=f"**{human_format(xp)}**", inline=True)
-        embed.add_field(name="📊 Sessions", value=f"**{data['total_sessions']}**", inline=True)
-
-        # Time stats
-        embed.add_field(name="⏱️ Total VC Time", value=f"`{format_duration(data['total_vc_time'])}`", inline=True)
-        embed.add_field(name="🎤 Mic On Time", value=f"`{format_duration(data['total_mic_time'])}`", inline=True)
-        embed.add_field(name="📺 Stream Time", value=f"`{format_duration(data['total_stream_time'])}`", inline=True)
-
-        # Streaks
-        embed.add_field(name="🔥 Current Streak", value=f"**{data['current_streak']}** day{'s' if data['current_streak'] != 1 else ''}", inline=True)
-        embed.add_field(name="🏆 Longest Streak", value=f"**{data['longest_streak']}** day{'s' if data['longest_streak'] != 1 else ''}", inline=True)
-
-        # Percentages
-        if data["total_vc_time"] > 0:
-            mic_pct = (data["total_mic_time"] / data["total_vc_time"]) * 100
-            stream_pct = (data["total_stream_time"] / data["total_vc_time"]) * 100
-            embed.add_field(
-                name="📈 Activity Breakdown",
-                value=f"Mic on: **{mic_pct:.1f}%** of VC time\nStreaming: **{stream_pct:.1f}%** of VC time",
-                inline=False
-            )
-
-        await ctx.send_followup(embed=embed)
+        rank = await self._rank_of(data["vc_xp"])
+        await ctx.send_followup(view=vc_stats_view(user, data, rank))
 
     @slash_command(description="View VC XP leaderboard!")
     async def vcleaderboard(self, ctx):
         await ctx.defer()
 
-        all_rows = await self._db_fetchall('SELECT user_id, vc_xp FROM vc_levelling ORDER BY vc_xp DESC')
-
-        if not all_rows:
+        rows = await self._db_fetchall(
+            'SELECT user_id, vc_xp FROM vc_levelling WHERE vc_xp > 0 ORDER BY vc_xp DESC, user_id')
+        if not rows:
             await ctx.send_followup("No one has earned VC XP yet!")
             return
 
-        # Find user's rank
-        user_rank = 0
-        for idx, row in enumerate(all_rows):
-            if row[0] == ctx.author.id:
-                user_rank = idx + 1
-                break
+        guild = ctx.guild
 
-        # Build paginated embeds
-        pages = []
-        page_size = 10
-        for page_start in range(0, len(all_rows), page_size):
-            page_rows = all_rows[page_start:page_start + page_size]
-            desc = ""
-            for i, row in enumerate(page_rows):
-                rank = page_start + i + 1
-                uid, xp = row
-                level = vc_level_from_xp(xp)
-                try:
-                    member = ctx.guild.get_member(uid)
-                    name = f"**{member.display_name}**" if member else f"**Unknown** ({uid})"
-                except:
-                    name = f"**Unknown** ({uid})"
+        def resolve(uid):
+            # The board spans every server, so most names will not be members here.
+            person = (guild.get_member(uid) if guild else None) or self.bot.get_user(uid)
+            return discord.utils.escape_markdown(person.display_name) if person else "Unknown user"
 
-                # Medal emojis for top 3
-                medal = ""
-                if rank == 1:
-                    medal = "🥇 "
-                elif rank == 2:
-                    medal = "🥈 "
-                elif rank == 3:
-                    medal = "🥉 "
-
-                desc += f"{medal}`{rank}` {name}\n　└─ Level **{level}** • {human_format(xp)} XP\n"
-
-            page_num = (page_start // page_size) + 1
-            total_pages = math.ceil(len(all_rows) / page_size)
-            embed = discord.Embed(
-                title="🎤 VC Leaderboard",
-                description=desc,
-                color=discord.Color.gold(),
-                timestamp=datetime.datetime.utcnow()
-            )
-            footer_txt = f"Page {page_num}/{total_pages}"
-            if user_rank > 0:
-                footer_txt += f" • Your rank: #{user_rank}"
-            embed.set_footer(text=footer_txt, icon_url=ctx.author.display_avatar.url)
-            pages.append(embed)
-
-        if len(pages) == 1:
-            await ctx.send_followup(embed=pages[0])
-        else:
-            # Use paginator view
-            view = LeaderboardPaginator(ctx, pages)
-            await ctx.send_followup(embed=pages[0], view=view)
-
-
-class LeaderboardPaginator(discord.ui.View):
-    """Simple paginator for VC leaderboard."""
-    def __init__(self, ctx, pages):
-        super().__init__(timeout=120)
-        self.ctx = ctx
-        self.pages = pages
-        self.current = 0
-
-        # Disable back buttons initially
-        self.first_btn.disabled = True
-        self.back_btn.disabled = True
-        if len(pages) <= 1:
-            self.next_btn.disabled = True
-            self.last_btn.disabled = True
-
-    def _update_buttons(self):
-        self.first_btn.disabled = self.current == 0
-        self.back_btn.disabled = self.current == 0
-        self.next_btn.disabled = self.current >= len(self.pages) - 1
-        self.last_btn.disabled = self.current >= len(self.pages) - 1
-
-    @discord.ui.button(label="⏮", style=discord.ButtonStyle.grey)
-    async def first_btn(self, button, interaction):
-        if interaction.user.id != self.ctx.author.id:
-            await interaction.response.send_message("You can't use this!", ephemeral=True)
-            return
-        self.current = 0
-        self._update_buttons()
-        await interaction.response.edit_message(embed=self.pages[0], view=self)
-
-    @discord.ui.button(label="◀", style=discord.ButtonStyle.grey)
-    async def back_btn(self, button, interaction):
-        if interaction.user.id != self.ctx.author.id:
-            await interaction.response.send_message("You can't use this!", ephemeral=True)
-            return
-        if self.current > 0:
-            self.current -= 1
-        self._update_buttons()
-        await interaction.response.edit_message(embed=self.pages[self.current], view=self)
-
-    @discord.ui.button(label="▶", style=discord.ButtonStyle.grey)
-    async def next_btn(self, button, interaction):
-        if interaction.user.id != self.ctx.author.id:
-            await interaction.response.send_message("You can't use this!", ephemeral=True)
-            return
-        if self.current < len(self.pages) - 1:
-            self.current += 1
-        self._update_buttons()
-        await interaction.response.edit_message(embed=self.pages[self.current], view=self)
-
-    @discord.ui.button(label="⏭", style=discord.ButtonStyle.grey)
-    async def last_btn(self, button, interaction):
-        if interaction.user.id != self.ctx.author.id:
-            await interaction.response.send_message("You can't use this!", ephemeral=True)
-            return
-        self.current = len(self.pages) - 1
-        self._update_buttons()
-        await interaction.response.edit_message(embed=self.pages[-1], view=self)
+        board = VcBoard([(r[0], r[1]) for r in rows], ctx.author.id, resolve)
+        await ctx.send_followup(view=VcBoardView(board))
 
 
 def setup(bot):
