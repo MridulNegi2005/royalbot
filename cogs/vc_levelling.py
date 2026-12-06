@@ -30,6 +30,11 @@ MEDALS = {1: "🥇", 2: "🥈", 3: "🥉"}
 WAVE_SEGMENTS = 12
 WAVE_EMOJI = [f"{kind}{i}" for kind in ("sw", "sx") for i in range(1, WAVE_SEGMENTS + 1)]
 
+# Custom stat icons (cogs/assests/vcicons), found by name like the wave. Each one falls back
+# to the standard emoji on its own until it is uploaded.
+STAT_ICONS = {"vc_time": "⏱️", "vc_mic": "🎤", "vc_stream": "📺", "vc_sessions": "📊", "vc_streak": "🔥"}
+CUSTOM_EMOJI = WAVE_EMOJI + list(STAT_ICONS)
+
 
 def vc_level_from_xp(xp):
     """Same formula as chat levelling: level = int(0.2 * sqrt(xp))"""
@@ -119,15 +124,21 @@ def vc_stats_view(user, data, rank, emojis=None):
         f"{progress_bar(ratio, emojis)} {ratio * 100:.0f}%\n"
         f"-# {compact(data['vc_xp'] - floor)} / {compact(ceiling - floor)} XP · "
         f"{compact(data['vc_xp'])} XP total")
+    def icon(name):
+        return (emojis or {}).get(name, STAT_ICONS[name])
+
+    # One TextDisplay per stat: inside a single block the emoji are as tall as the
+    # line, so the rows touched. Separate blocks get the container's own spacing.
+    container.add_separator(divider=True)
+    container.add_text(f"{icon('vc_time')} **Time in voice** · {format_duration(total)}")
+    container.add_text(f"{icon('vc_mic')} **Mic on** · "
+                       f"{format_duration(data['total_mic_time'])}{share(data['total_mic_time'])}")
+    container.add_text(f"{icon('vc_stream')} **Streaming** · "
+                       f"{format_duration(data['total_stream_time'])}{share(data['total_stream_time'])}")
+    container.add_text(f"{icon('vc_sessions')} **Sessions** · {data['total_sessions']}")
     container.add_separator(divider=True)
     container.add_text(
-        f"⏱️ **Time in voice** · {format_duration(total)}\n"
-        f"🎤 **Mic on** · {format_duration(data['total_mic_time'])}{share(data['total_mic_time'])}\n"
-        f"📺 **Streaming** · {format_duration(data['total_stream_time'])}{share(data['total_stream_time'])}\n"
-        f"📊 **Sessions** · {data['total_sessions']}")
-    container.add_separator(divider=True)
-    container.add_text(
-        f"🔥 **Streak** · {plural(data['current_streak'], 'day')}"
+        f"{icon('vc_streak')} **Streak** · {plural(data['current_streak'], 'day')}"
         f" · best {plural(data['longest_streak'], 'day')}")
 
     view = discord.ui.DesignerView(timeout=None)
@@ -218,36 +229,36 @@ class VCLevelling(commands.Cog):
         # at a time across all of Discord, so one session per user is enough.
         self.active_sessions = {}
 
-        self.wave = {}
-        self._wave_checked = 0.0
+        self.custom = {}
+        self._custom_checked = 0.0
 
         # Start the XP loop (pool + table creation happens in before_xp_tick)
         self.xp_tick_loop.start()
 
-    async def _wave_emojis(self):
-        """sw1..sw12 and sx1..sx12 by name: the bot's own emojis first, then any server's.
+    async def _custom_emojis(self):
+        """Wave and stat emojis by name -> '<:name:id>': the bot's own first, then any server's.
 
-        Rechecked at most once a minute until all 24 exist, so uploading them takes
-        effect without a restart and a half-finished upload falls back to the text bar."""
-        if len(self.wave) == len(WAVE_EMOJI):
-            return self.wave
+        Discord renders a custom emoji from its id; the name is only how we find it, so a
+        re-upload needs no code change. Rechecked at most once a minute until all of them
+        exist, so an upload takes effect without a restart."""
+        if len(self.custom) == len(CUSTOM_EMOJI):
+            return self.custom
         now = time.monotonic()
-        if now - self._wave_checked < 60:
-            return self.wave
-        self._wave_checked = now
+        if now - self._custom_checked < 60:
+            return self.custom
+        self._custom_checked = now
         found = {}
         try:
             for emoji in await self.bot.fetch_emojis():
-                if emoji.name in WAVE_EMOJI:
+                if emoji.name in CUSTOM_EMOJI:
                     found.setdefault(emoji.name, str(emoji))
         except discord.HTTPException as e:
             print(f"[vc_levelling] could not list the bot's emojis: {e}")
         for emoji in self.bot.emojis:
-            if emoji.name in WAVE_EMOJI:
+            if emoji.name in CUSTOM_EMOJI:
                 found.setdefault(emoji.name, str(emoji))
-        self.wave = found
-        if len(found) == len(WAVE_EMOJI):
-            print("[vc_levelling] sound-wave bar emojis found.")
+        self.custom = found
+        print(f"[vc_levelling] custom emojis found: {len(found)} of {len(CUSTOM_EMOJI)}")
         return found
 
     # ─── DATABASE HELPERS (aiopg) ────────────────────────────
@@ -685,7 +696,7 @@ class VCLevelling(commands.Cog):
             return
 
         rank = await self._rank_of(data["vc_xp"])
-        await ctx.send_followup(view=vc_stats_view(user, data, rank, await self._wave_emojis()))
+        await ctx.send_followup(view=vc_stats_view(user, data, rank, await self._custom_emojis()))
 
     @slash_command(description="View VC XP leaderboard!")
     async def vcleaderboard(self, ctx):
