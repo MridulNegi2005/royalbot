@@ -6,6 +6,8 @@ from dotenv import load_dotenv
 load_dotenv()
 import json
 import asyncio
+import ui
+from ui import icon, card, view
 sent_users=[]
 intents = discord.Intents().all()
 # we need members intent too
@@ -14,11 +16,18 @@ intents.message_content=True
 bot = commands.Bot(command_prefix="=",intents=intents)
 bot.remove_command("help")
 
+TICKETS = 853590083739582474
+GUILD = 767591734841835540
+FOOTER = "Cosmic Shock · Help and support"
+NO_PINGS = discord.AllowedMentions.none()
 
 
 @bot.event
 async def on_ready():
 	print('We have logged in as {0.user}'.format(bot))
+	if not bot.__dict__.get('_icons_loaded'):
+		bot._icons_loaded = True
+		await ui.load_icons(bot)
 	await bot.change_presence(status=discord.Status.dnd ,activity=discord.Activity(type=discord.ActivityType.listening, name="COSMIC'S UNIVERSE | DM for help!"))
 class invite2(discord.ui.View):
 	def __init__(self):
@@ -59,42 +68,53 @@ def describe_extras(message):
 		lines.append("[voice message]")
 	return "\n".join(lines)
 
-def relay_embed(message,title,colour):
+def relay_card(message,files,title,icon_name,author,buttons=None):
 	body = message.content or ""
 	extras = describe_extras(message)
 	if extras:
 		body = f"{body}\n{extras}".strip()
-	if not body:
-		body = "*no text*"
-	embed = discord.Embed(description=body, colour=colour)
-	embed.set_author(name=title)
-	# One embed shows one image, so name the rest instead of dropping them silently.
-	images = [a for a in message.attachments if (a.content_type or "").startswith("image/")]
+	container = card()
+	container.add_section(
+		discord.ui.TextDisplay(f"### {icon(icon_name)} {title}\n-# {author}"),
+		accessory=discord.ui.Thumbnail(author.display_avatar.url))
+	container.add_separator(divider=True)
+	container.add_text(body[:3500] if body else "-# no text")
+	# A container only shows attachments it points at: images in a gallery, the rest
+	# as file blocks. They refer to the re-uploaded copies, not the original message.
+	kinds = {a.filename: (a.content_type or "") for a in message.attachments}
+	images = [f.filename for f in files if kinds.get(f.filename, "").startswith("image/")]
 	if images:
-		embed.set_image(url=images[0].url)
-	others = [a for a in message.attachments if a not in images[:1]]
-	if others:
-		embed.add_field(name=f"{len(others)} more attachment(s)",
-		                value="\n".join(a.filename for a in others)[:1024], inline=False)
-	return embed
+		container.add_gallery(*[discord.MediaGalleryItem(f"attachment://{name}") for name in images[:10]])
+	for f in files:
+		if f.filename not in images[:10]:
+			container.add_file(f"attachment://{f.filename}")
+	if buttons:
+		container.add_separator(divider=True)
+		container.add_item(discord.ui.ActionRow(*buttons))
+	return view(container)
 
-class Confirm(discord.ui.View):
+def notice(icon_name,title,text=None,footer=FOOTER):
+	container = card()
+	container.add_text(f"### {icon(icon_name)} {title}")
+	if text:
+		container.add_text(text)
+	if footer:
+		container.add_separator(divider=True)
+		container.add_text(f"-# {footer}")
+	return view(container)
+
+class ConfirmButtons(discord.ui.ActionRow):
 	def __init__(self,message):
-		# Not self.message: discord.ui.View owns that name and py-cord overwrites it
-		# with the bot's own prompt when the view is sent, which is why the first
-		# message always arrived in the ticket as an empty embed.
-		self.origin=message
 		super().__init__()
+		# Kept as origin: on a View, self.message is overwritten by py-cord with the
+		# bot's own prompt, which is how the first message used to reach staff empty.
+		self.origin=message
 	@discord.ui.button(emoji ="<:BS_Tick:881610301152305202>", style=discord.ButtonStyle.green)
 	async def tick(self,button,interaction):
-		embed = discord.Embed(color=0x00FFFF)
-		embed.set_author(name=f"Cosmic Shock Support", icon_url="https://cdn.discordapp.com/attachments/823112885877735435/1013500182765252639/a_4bef9ab663e08abc11d6e7b28a386729.gif")
-		embed.add_field(name='Your ticket has been initiated', value="You may now describe your issue below. Staff will contact you shortly!")
-		embed.set_footer(text="Cosmic Shock | Help & Support ")
-					
-		await interaction.response.send_message(embed=embed)
+		await interaction.response.send_message(view=notice(
+			"i_ok","Your ticket is open","Describe your issue here. Staff will reply shortly."))
 
-		guild = bot.get_guild(767591734841835540)
+		guild = bot.get_guild(GUILD)
 		categ = discord.utils.get(guild.categories, name = "Modmail tickets")
 		mod = discord.utils.get(guild.roles, name = "TΞAM COSMIC")
 		if not categ:
@@ -105,21 +125,29 @@ class Confirm(discord.ui.View):
 			}
 			categ = await guild.create_category(name = "Modmail tickets", overwrites = overwrites)
 
-		channel = bot.get_channel(853590083739582474)
+		channel = bot.get_channel(TICKETS)
 		thread = discord.utils.get(channel.threads, name = f"{str(interaction.user.name)}{interaction.user.discriminator}",archived=False)
 		if not thread:
-			new = discord.Embed(title="New ticket",color=0xFFED89,description="Type a Message in this channel to reply. Messages starting with the server prefix '=' are ignored, and can be used for staff discussion.The messages sent by the bots are ignored too. Use the command =close [reason] to close this ticket.")
-			new.add_field(name="User",value=f"{interaction.user.mention}\n ({interaction.user.id})")
-			new.set_footer(text=interaction.user,icon_url = interaction.user.display_avatar.url)
-			logs = bot.get_channel(853590083739582474)
-			log_new = discord.Embed(title="New Ticket",color=discord.Color.green())
-			log_new.set_footer(icon_url = interaction.user.display_avatar.url,text=str(interaction.user)+f" ({interaction.user.id})")
-			first =await logs.send(embed=log_new)
-			thread = await first.create_thread(name = f"{str(interaction.user.name)}{interaction.user.discriminator}")
-			message = await thread.send(f"{interaction.user.id}",embed=new)
-			await message.pin(reason="Modmail Ticket")
-			#await thread.send("<@&816681109001207808><@&767591734850879497>",allowed_mentions=discord.AllowedMentions(roles=False))
-			guild = bot.get_guild(767591734841835540)
+			user = interaction.user
+			opener = card()
+			opener.add_section(
+				discord.ui.TextDisplay(f"### {icon('i_inbox')} New ticket\n-# {user} · {user.id}"),
+				accessory=discord.ui.Thumbnail(user.display_avatar.url))
+			first = await channel.send(view=view(opener),allowed_mentions=NO_PINGS)
+			thread = await first.create_thread(name = f"{str(user.name)}{user.discriminator}")
+			# The bot finds the member again from this pin's text, so it stays a bare id.
+			pinned = await thread.send(f"{user.id}")
+			await pinned.pin(reason="Modmail Ticket")
+			info = card()
+			info.add_section(
+				discord.ui.TextDisplay(f"## {icon('i_envelope')} New ticket\n-# {user} · {user.id}"),
+				accessory=discord.ui.Thumbnail(user.display_avatar.url))
+			info.add_separator(divider=True)
+			info.add_text(f"{icon('i_user')} **User** · {user.mention}")
+			info.add_text(f"{icon('i_chat')} Type in this thread to reply. Messages starting with `=` stay between staff, and bot messages are ignored.")
+			info.add_text(f"{icon('i_lock')} Close the ticket with `=close [reason]`.")
+			await thread.send(view=view(info),allowed_mentions=NO_PINGS)
+			guild = bot.get_guild(GUILD)
 			mod = discord.utils.get(guild.roles,id=816681109001207808)
 			admin = discord.utils.get(guild.roles,id=767591734850879495)
 			for staff_member in set((mod.members if mod else []) + (admin.members if admin else [])):
@@ -127,21 +155,25 @@ class Confirm(discord.ui.View):
 					await thread.add_user(staff_member)
 				except discord.HTTPException:
 					pass
-			
-			categ = discord.utils.get(guild.categories, name = "Modmail tickets")
-						
-		file = await collect_files(self.origin)
-		embed = relay_embed(self.origin,"Message Received",0xb734eb)
-		embed.set_footer(text=interaction.user,icon_url = interaction.user.display_avatar.url)
-		await thread.send(embed = embed,files=file)
+
+		files = await collect_files(self.origin)
+		await thread.send(view=relay_card(self.origin,files,"Message received","i_inbox",interaction.user),
+						  files=files,allowed_mentions=NO_PINGS)
 	@discord.ui.button(emoji ="<:BS_Cross:881610413874225292>", style=discord.ButtonStyle.red)
 	async def cross(self,button,interaction):
-		embed = discord.Embed(color=0x00FFFF)
-		embed.set_author(name=f"Cosmic Shock Support", icon_url="https://cdn.discordapp.com/attachments/823112885877735435/1013500182765252639/a_4bef9ab663e08abc11d6e7b28a386729.gif")
-		embed.add_field(name='Your ticket request has been cancelled', value="\u200b")
-		embed.set_footer(text="Cosmic Shock | Help & Suport ")
-		await interaction.response.send_message(embed=embed)
-		sent_users.remove(interaction.user.id)
+		await interaction.response.send_message(view=notice("i_no","Request cancelled","No ticket was opened."))
+		try:
+			sent_users.remove(interaction.user.id)
+		except ValueError:
+			pass
+
+def confirm_view(message):
+	container = card()
+	container.add_text(f"### {icon('i_envelope')} Contact the staff?\nOpen a ticket and your messages here go straight to the Cosmic's Universe team.")
+	container.add_separator(divider=True)
+	container.add_item(ConfirmButtons(message))
+	container.add_text(f"-# Cosmic's Universe · Modmail")
+	return view(container,timeout=600)
 
 @bot.command()
 async def invite(ctx):
@@ -151,44 +183,45 @@ async def close(ctx,*,message="No reason was provided"):
 	thread = ctx.channel
 	msg = message
 	parent = thread.parent_id
-	if parent == 853590083739582474:
+	if parent == TICKETS:
 		messages = await thread.pins()
-		member = ctx.guild.get_member(int(messages[0].content))
-		if member : 
-			embed = discord.Embed(title="Ticket Closed!",description=msg,color=0xe80000)
-			embed.set_author(name = ctx.author, icon_url = ctx.author.display_avatar.url)
-			if member:
-				await member.send(embed=embed)
+		member = ctx.guild.get_member(int(messages[0].content)) if messages else None
+		if member :
+			await member.send(view=notice("i_lock","Ticket closed",msg,f"Closed by {ctx.author}"))
 			await thread.edit(archived=True)
-			guild = bot.get_guild(767591734841835540)
-			categ = discord.utils.get(guild.categories, name = "Modmail tickets")
-			logs = bot.get_channel(853590083739582474)
-			log_close = discord.Embed(title="Ticket closed",description=msg,color=discord.Color.red())
-			log_close.set_author(icon_url=member.display_avatar.url,name=f"{member} ({member.id})")
-			log_close.set_footer(icon_url = ctx.author.display_avatar.url,text=ctx.author)
-			await logs.send(embed=log_close)
-			sent_users.remove(member.id)
-	
+			logs = bot.get_channel(TICKETS)
+			closed = card()
+			closed.add_section(
+				discord.ui.TextDisplay(f"### {icon('i_lock')} Ticket closed\n-# {member} · {member.id}"),
+				accessory=discord.ui.Thumbnail(member.display_avatar.url))
+			closed.add_separator(divider=True)
+			closed.add_text(f"{icon('i_chat')} **Reason** · {msg[:1500]}")
+			closed.add_text(f"-# {icon('i_shield')} Closed by {ctx.author}")
+			await logs.send(view=view(closed),allowed_mentions=NO_PINGS)
+			try:
+				sent_users.remove(member.id)
+			except ValueError:
+				pass
+
 
 @bot.listen("on_message")
 async def support(message):
-	view=Confirm(message)
 	try:
-		guild = bot.get_guild(767591734841835540)
+		guild = bot.get_guild(GUILD)
 		categ = discord.utils.get(guild.categories, name = "Modmail tickets")
-		channel = bot.get_channel(853590083739582474)
+		channel = bot.get_channel(TICKETS)
 		thread = discord.utils.get(channel.threads, name = f"{str(message.author.name)}{message.author.discriminator}",archived=False)
 		if not thread:
 			try:
 				sent_users.remove(message.author.id)
 			except:
 				pass
-	except : 
+	except :
 		pass
 	if message.author == bot.user:
 		return
 	if str(message.channel.type) == "private":
-		guild = bot.get_guild(767591734841835540)
+		guild = bot.get_guild(GUILD)
 		if guild.get_member(message.author.id) is not None:
 			pass
 		else:
@@ -196,18 +229,16 @@ async def support(message):
 			await message.author.send("https://discord.gg/9peGjQZpbF")
 			return
 		if message.author.id in sent_users: # Ensure the intial message hasn't been sent before
-			guild = bot.get_guild(767591734841835540)
+			guild = bot.get_guild(GUILD)
 			categ = discord.utils.get(guild.categories, name = "Modmail tickets")
-			channel = bot.get_channel(853590083739582474)
+			channel = bot.get_channel(TICKETS)
 			thread = discord.utils.get(channel.threads, name = f"{str(message.author.name)}{message.author.discriminator}",archived=False)
 			if thread:
-				file = await collect_files(message)
-				embed = relay_embed(message,"Message Received",0xb734eb)
-				embed.set_footer(text=message.author,icon_url = message.author.display_avatar.url)
-				await thread.send(embed = embed,files=file)
-				msg = message
-				await msg.add_reaction("<:BS_Tick:881610301152305202>")
-			
+				files = await collect_files(message)
+				await thread.send(view=relay_card(message,files,"Message received","i_inbox",message.author),
+								  files=files,allowed_mentions=NO_PINGS)
+				await message.add_reaction("<:BS_Tick:881610301152305202>")
+
 		else:
 			if guild.get_member(message.author.id) is not None:
 				pass
@@ -215,19 +246,13 @@ async def support(message):
 				await message.author.send("You are not a member of Cosmic's Universe! Join the server for any help or support needed!")
 				await message.author.send("discord.gg/sFj5b45ZY4")
 				return
-			modmail_channel = bot.get_channel(848872549315641345)
-
-			embed = discord.Embed(color=0x00FFFF)
-			embed.set_author(name=f"Cosmic Shock Modmail System", icon_url="https://cdn.discordapp.com/attachments/823112885877735435/1013500182765252639/a_4bef9ab663e08abc11d6e7b28a386729.gif")
-			embed.add_field(name='Do you really want to get support from our staffs?', value=f"React below to confirm")
-			embed.set_footer(text="Cosmic's Universe | Modmail")
-			msg = await message.author.send(embed=embed,view=view)
+			await message.author.send(view=confirm_view(message))
 			sent_users.append(message.author.id) # add this user to the list of sent users
 
 	elif isinstance(message.channel, discord.Thread):
 		thread = message.channel
 		parent = thread.parent_id
-		if parent == 853590083739582474:
+		if parent == TICKETS:
 			try:
 				messages = await thread.pins()
 				if not messages:
@@ -241,26 +266,24 @@ async def support(message):
 					if message.author.bot == True:
 						await message.add_reaction("<:BS_Cross:881610413874225292>")
 						return
-					embed1 = relay_embed(message,"Message Received",0x61eb34)
-					embed1.set_footer(text=message.author,icon_url = message.author.display_avatar.url)
 					# Read once, up front. The echo below used to re-download them after
 					# message.delete(), by which point the CDN links were dead.
 					files_to_user = await collect_files(message)
 					files_to_thread = await collect_files(message)
-					message2 = await member.send(embed = embed1,files=files_to_user)
-					view=discord.ui.View(timeout=None)
+					message2 = await member.send(view=relay_card(message,files_to_user,"Message from staff","i_inbox",message.author),
+												 files=files_to_user,allowed_mentions=NO_PINGS)
 					dm = member.dm_channel or await member.create_dm()
-					view.add_item(delete(str(message2.id),dm))                                              
-					embed = relay_embed(message,"Message Sent",0x61eb34)
-					embed.set_footer(text=message.author,icon_url = message.author.display_avatar.url)
 					await message.delete()
-					await message.channel.send(embed=embed,view=view,files=files_to_thread)
+					await message.channel.send(
+						view=relay_card(message,files_to_thread,"Message sent","i_outbox",message.author,
+										buttons=[delete(str(message2.id),dm)]),
+						files=files_to_thread,allowed_mentions=NO_PINGS)
 				else:
 					await message.channel.send("The user left the server. You may now close ticket with `=close [reason]` command")
 					return
 			except Exception as e:
 				print(e)
-				
+
 
 #https://discord.com/api/oauth2/authorize?client_id=847160870000656425&permissions=0&scope=bot
 bot.run(os.getenv('DISCORD_MODMAIL_TOKEN'))
