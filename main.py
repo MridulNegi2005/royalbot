@@ -20,6 +20,8 @@ import socket
 import heroku3
 import platform
 import wavelink
+import ui
+from ui import icon, card, view
 from dotenv import load_dotenv
 load_dotenv()
 
@@ -146,20 +148,15 @@ class invite2(discord.ui.View):
 	async def on_timeout(self,interaction):
 		await interaction.response.send_message("WTF")
 
+# Icon names, not emoji: the custom icons are only known once the bot has logged in.
 HELP_MODULES = (
-	("Main Menu", "<:warn:918879085789331456>", "View main page"),
-	("General", "<:settings:918878102900310016>", "General common commands"),
-	("Server Config", "<:configuration:918878174190907464>", "Commands related to server config."),
-	("Moderation", "<:moderation:918877676478021642>", "Help to moderatate the server. Mods must see it!"),
-	("Music", "<:music:918875299326877696>", "Listen to the music and enjoy! :)"),
+	("Main Menu", "i_help", "View main page"),
+	("General", "i_sparkles", "General common commands"),
+	("Server Config", "i_settings", "Commands related to server config."),
+	("Moderation", "i_shield", "Help to moderate the server. Mods must see it!"),
+	("Music", "i_music", "Listen to the music and enjoy! :)"),
 )
-HELP_TITLES = (
-	"<:help:928002911823343616> Cosmic Bot Help <:help:928002911823343616>",
-	"<:settings:918878102900310016> General Commands <:settings:918878102900310016>",
-	"<:configuration:918878174190907464> Server Config. <:configuration:918878174190907464>",
-	"<:moderation:918877676478021642> Moderation Commands <:moderation:918877676478021642>",
-	"<:music:918875299326877696> Music <:music:918875299326877696>",
-)
+HELP_TITLES = ("Cosmic Bot help", "General commands", "Server config", "Moderation commands", "Music")
 HELP_CATEGORIES = (None, "general", "server config", "moderation", "music")
 TEXT_BUDGET = 3600
 
@@ -179,8 +176,8 @@ def build_help_pages(rows, footer, owner):
 		if bucket is not None:
 			bucket.append(f"**{row[1]}**\n{row[2]}")
 
-	bodies = ["\n".join(f"{emoji} **{label}**\n{description}"
-					   for label, emoji, description in HELP_MODULES)]
+	bodies = [[f"{icon(name)} **{label}** · {description}"
+			   for label, name, description in HELP_MODULES[1:]]]
 	for category in HELP_CATEGORIES[1:]:
 		bodies.append("\n".join(grouped[category]) or "No commands listed yet.")
 	return HelpPages(bodies, footer, owner)
@@ -193,9 +190,9 @@ class Dropdown(discord.ui.Select):
 			placeholder="Choose module",
 			min_values=1,
 			max_values=1,
-			options=[discord.SelectOption(label=label, description=description, emoji=emoji,
+			options=[discord.SelectOption(label=label, description=description, emoji=icon(name),
 										  default=index == page)
-					 for index, (label, emoji, description) in enumerate(HELP_MODULES)],
+					 for index, (label, name, description) in enumerate(HELP_MODULES)],
 		)
 
 	async def callback(self, interaction: discord.Interaction):
@@ -215,10 +212,15 @@ class Help(discord.ui.DesignerView):
 	def __init__(self, pages, page=0):
 		super().__init__(timeout=180, disable_on_timeout=True)
 		page = max(0, min(page, len(pages.bodies) - 1))
-		container = discord.ui.Container(color=0x5d27a1)
-		container.add_text(f"### {HELP_TITLES[page]}")
+		container = card()
+		container.add_text(f"## {icon(HELP_MODULES[page][1])} {HELP_TITLES[page]}")
 		container.add_separator(divider=True)
-		container.add_text(pages.bodies[page][:TEXT_BUDGET])
+		body = pages.bodies[page]
+		if isinstance(body, list):
+			for line in body:
+				container.add_text(line)
+		else:
+			container.add_text(body[:TEXT_BUDGET])
 		container.add_separator(divider=True)
 		container.add_text(f"-# {pages.footer}")
 		container.add_row(Dropdown(pages, page))
@@ -227,16 +229,13 @@ class Help(discord.ui.DesignerView):
 
 def command_help_card(hint, note):
 	"""hint is a help.db row: category, name, description, syntax, example."""
-	view = discord.ui.DesignerView(timeout=None)
-	container = discord.ui.Container(color=0xe02626)
-	container.add_text(f"### {prefix}{hint[1]}\n-# {note}")
+	container = card()
+	container.add_text(f"## {icon('i_help')} {prefix}{hint[1]}\n-# {note}")
 	container.add_separator(divider=True)
-	container.add_text(
-		f"**Description**\n{hint[2]}\n\n"
-		f"**Syntax**\n`{prefix}{hint[3]}`\n\n"
-		f"**Example**\n{hint[4].format(prefix)}"[:TEXT_BUDGET])
-	view.add_item(container)
-	return view
+	container.add_text(f"**Description**\n{hint[2]}"[:TEXT_BUDGET // 2])
+	container.add_text(f"**Syntax** · `{prefix}{hint[3]}`")
+	container.add_text(f"**Example** · {hint[4].format(prefix)}"[:TEXT_BUDGET // 4])
+	return view(container)
 
 async def connect_lavalink():
 	uri = os.getenv("LAVALINK_URI", "http://127.0.0.1:2333")
@@ -266,6 +265,7 @@ async def on_ready():
 	print('We have logged in as {0.user}'.format(bot))
 	if not bot.__dict__.get('_startup_done'):
 		bot._startup_done = True
+		await ui.load_icons(bot)
 		try_load_extension("cogs.sub")
 		await connect_lavalink()
 def try_load_extension(name):
@@ -302,9 +302,10 @@ try_load_extension("cogs.vc_levelling")
 print('All cogs loaded!')
 @bot.slash_command(description="Check out the response time!")
 async def ping(ctx):
-    latency = bot.latency
-    pong = discord.Embed(title="Cosmic Bot",description="Bot latency is : " +str((round(latency, 5))*1000) + " milliseconds!",color=discord.Color.blue())
-    await ctx.respond(embed=pong)
+    container = card()
+    container.add_text(f"### {icon('i_ping')} Pong")
+    container.add_text(f"{icon('i_server')} **Gateway latency** · {round(bot.latency * 1000)} ms")
+    await ctx.respond(view=view(container))
 @bot.slash_command(description="Love this bot? Invite right now!!")
 async def invite(ctx):
     await ctx.respond("Thanks for using this bot! You can invite it from link below!",view=invite2())
@@ -323,10 +324,10 @@ def is_cog_loaded(cog_name):
 	"""Check if a cog is currently loaded."""
 	return f"cogs.{cog_name}" in bot.extensions
 
-class CogActionView(discord.ui.View):
+class CogActions(discord.ui.ActionRow):
 	"""Buttons to Load / Unload / Reload a selected cog."""
 	def __init__(self, cog_name):
-		super().__init__(timeout=60)
+		super().__init__()
 		self.cog_name = cog_name
 
 	@discord.ui.button(label="Load", style=discord.ButtonStyle.green, emoji="📥")
@@ -376,31 +377,23 @@ class CogSelect(discord.ui.Select):
 
 	async def callback(self, interaction: discord.Interaction):
 		selected_cog = self.values[0]
-		status = "✅ **Loaded**" if is_cog_loaded(selected_cog) else "❌ **Not loaded**"
-		embed = discord.Embed(
-			title=f"🔧 Manage Cog: `{selected_cog}`",
-			description=f"Current status: {status}\n\nChoose an action below:",
-			color=discord.Color.blurple()
-		)
-		await interaction.response.send_message(embed=embed, view=CogActionView(selected_cog), ephemeral=True)
-
-class CogManageView(discord.ui.View):
-	"""View containing the cog selection dropdown."""
-	def __init__(self):
-		super().__init__(timeout=120)
-		self.add_item(CogSelect())
+		loaded = is_cog_loaded(selected_cog)
+		container = card()
+		container.add_text(f"### {icon('i_settings')} `{selected_cog}`")
+		container.add_text(f"{icon('i_ok' if loaded else 'i_no')} **Status** · {'Loaded' if loaded else 'Not loaded'}")
+		container.add_item(CogActions(selected_cog))
+		await interaction.response.send_message(view=view(container, timeout=60), ephemeral=True)
 
 @bot.slash_command(description="Manage bot extensions (load/unload/reload)", default_permission=False)
 @discord.default_permissions(administrator=True)
 async def cogs(ctx):
 	cog_names = get_all_cog_names()
 	loaded = [n for n in cog_names if is_cog_loaded(n)]
-	embed = discord.Embed(
-		title="⚙️ Cog Manager",
-		description=f"**{len(loaded)}** / **{len(cog_names)}** cogs loaded.\n\nSelect a cog from the dropdown below to manage it.",
-		color=discord.Color.blurple()
-	)
-	await ctx.respond(embed=embed, view=CogManageView(), ephemeral=True)
+	container = card()
+	container.add_text(f"## {icon('i_settings')} Cog manager\n-# {len(loaded)} of {len(cog_names)} cogs loaded")
+	container.add_separator(divider=True)
+	container.add_row(CogSelect())
+	await ctx.respond(view=view(container, timeout=120), ephemeral=True)
 
 @bot.slash_command(description="Resync application commands", default_permission=False)
 @discord.default_permissions(administrator=True)
@@ -452,35 +445,45 @@ async def lfg(ctx,*, msg="Somebody wants to play?"):
 @bot.slash_command(description="Get inspired!")
 async def quote(ctx):
 	msg = get_quote()
-	embed = discord.Embed(title="QUOTE", description=msg, color=0x6a23a1)
-	await ctx.respond(embed=embed)
+	container = card()
+	container.add_text(f"### {icon('i_sparkles')} Quote of the moment")
+	container.add_text(f"> {msg}")
+	await ctx.respond(view=view(container))
+
+
+async def send_list(ctx, heading, icon_name, lines):
+	"""Long lists split across cards, each under Discord's text limit."""
+	page, used, first = [], 0, True
+	async def flush():
+		container = card()
+		container.add_text(f"## {icon(icon_name)} {heading}" if first else f"-# {heading}, continued")
+		container.add_separator(divider=True)
+		container.add_text("\n".join(page))
+		await ctx.send(view=view(container), allowed_mentions=discord.AllowedMentions.none())
+	for line in lines:
+		if used + len(line) + 1 > TEXT_BUDGET:
+			await flush()
+			page, used, first = [], 0, False
+		page.append(line)
+		used += len(line) + 1
+	if page:
+		await flush()
 
 
 @bot.slash_command(description="Get list of roles",default_permission=False)
 @discord.default_permissions(administrator=True,)
 async def roles(ctx):
-	desc = ""
-	guild = ctx.guild
-	for role in guild.roles:
-		desc = desc + f"{role.mention}\n"
-
-	chan = discord.Embed(title="All roles", description=desc,color=0xbbff87)
-	await ctx.send(embed=chan)
+	await ctx.respond(f"Listing {len(ctx.guild.roles)} roles\u2026", ephemeral=True)
+	await send_list(ctx, f"{len(ctx.guild.roles)} roles", "i_role",
+					[role.mention for role in reversed(ctx.guild.roles)])
 
 
 @bot.slash_command(description="Get list of all channels",default_permission=False)
 @discord.default_permissions(administrator=True,)
 async def channels(ctx):
-	guild = ctx.guild
-	counter = 0
-	chan = discord.Embed(title="All Channels",color=0xbbff87)
-	for x in guild.text_channels:
-		counter = counter +1
-		if counter == 26 or counter == 51 or counter == 76:
-			await ctx.send(embed=chan)
-			chan = discord.Embed(title="\u200b",color=0xbbff87)
-		chan.add_field(name=x, value="\u200b", inline=False)
-	await ctx.send(embed=chan)
+	await ctx.respond(f"Listing {len(ctx.guild.text_channels)} channels\u2026", ephemeral=True)
+	await send_list(ctx, f"{len(ctx.guild.text_channels)} text channels", "i_channel",
+					[channel.mention for channel in ctx.guild.text_channels])
 
 @bot.slash_command(description="Get help related this bot.")
 async def help(ctx,query:Option(str,"Help regarding particular module/command",required=False,default=None)):
@@ -724,10 +727,10 @@ async def on_command_error(ctx, error):
 	elif isinstance(error, commands.MissingPermissions):
 		await ctx.send("You dont have permission to use that command")
 	elif isinstance(error, commands.CommandOnCooldown):
-		time = error.retry_after
-		time = convert(time)
-		embed = discord.Embed(title="Command on Cooldown!",description=f"The command was used recently! Try again in **{time}**")
-		await ctx.send(embed=embed)
+		container = card()
+		container.add_text(f"### {icon('i_hourglass')} On cooldown")
+		container.add_text(f"That command was used recently. Try again <t:{int(time.time() + error.retry_after)}:R>.")
+		await ctx.send(view=view(container))
 	elif isinstance(error,commands.MissingRequiredArgument):
 		cur.execute("SELECT * FROM command WHERE name like ?", (ctx.command.name,))
 		hint = cur.fetchone()
