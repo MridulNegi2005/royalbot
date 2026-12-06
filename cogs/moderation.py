@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 from main import query, con
+from ui import icon, card, view
 
 # ── Load config ──────────────────────────────────────────────
 
@@ -55,59 +56,64 @@ WARN_REASON_CAP = 300
 MAX_WARNS_SHOWN = 15
 
 
-def _card(color):
-    view = discord.ui.DesignerView(timeout=None)
-    container = discord.ui.Container(color=color)
-    view.add_item(container)
-    return view, container
+def _card():
+    container = card()
+    return view(container), container
 
 
-def log_card(*, title: str, description: str, color: int = 0x2f3136,
+def log_card(*, title: str, description: str, icon_name: str = "i_shield",
              moderator: discord.Member = None, target: discord.Member | discord.User = None,
              fields: list[tuple[str, str]] | None = None):
-    view, container = _card(color)
-    head = discord.ui.TextDisplay(f"### {title}\n{description}")
+    v, container = _card()
+    head = discord.ui.TextDisplay(f"### {icon(icon_name)} {title}\n{description}")
     if target:
         container.add_section(head, accessory=discord.ui.Thumbnail(target.display_avatar.url))
     else:
         container.add_item(head)
     if fields:
-        body = "\n".join(f"**{name}**\n{value}" for name, value in fields)
         container.add_separator(divider=True)
-        container.add_text(body[:TEXT_BUDGET])
+        used = 0
+        for name, value in fields:
+            line = f"**{name}** · {value}" if "\n" not in str(value) else f"**{name}**\n{value}"
+            line = line[:TEXT_BUDGET - used]
+            if not line:
+                break
+            container.add_text(line)
+            used += len(line)
     stamp = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
-    container.add_separator(divider=False)
-    container.add_text(f"-# {moderator} · <t:{stamp}:f>" if moderator else f"-# <t:{stamp}:f>")
-    return view
+    container.add_separator(divider=True)
+    container.add_text(f"-# {icon('i_shield')} {moderator} · <t:{stamp}:f>" if moderator else f"-# <t:{stamp}:f>")
+    return v
 
 
 def warn_card(member, moderator, reason):
-    view, container = _card(member.color)
-    container.add_text(
-        f"{member.mention} has been warned by {moderator.mention}.\n"
-        f"**Reason:** {reason[:TEXT_BUDGET]}")
-    return view
+    v, container = _card()
+    container.add_text(f"### {icon('i_warn')} Warning issued")
+    container.add_text(f"{icon('i_user')} {member.mention} was warned by {moderator.mention}")
+    container.add_text(f"{icon('i_chat')} **Reason** · {reason[:TEXT_BUDGET]}")
+    return v
 
 
 def warnings_card(user, entries, total=None):
     """entries: (warn_id, reason, moderator name, date), newest first."""
     total = len(entries) if total is None else total
-    view, container = _card(0xe83535)
+    v, container = _card()
     container.add_section(
-        discord.ui.TextDisplay(f"### {total} Warning(s)\n{user.name} (`{user.id}`)"),
+        discord.ui.TextDisplay(f"## {icon('i_warn')} {total} warning{'' if total == 1 else 's'}\n"
+                               f"-# {user.name} · `{user.id}`"),
         accessory=discord.ui.Thumbnail(user.display_avatar.url))
 
     if not entries:
         container.add_separator(divider=True)
-        container.add_text("No warnings found.")
-        return view
+        container.add_text(f"{icon('i_ok')} A clean record.")
+        return v
 
     container.add_separator(divider=True)
     used = 0
     shown = 0
     for warn_id, reason, mod_name, date in entries[:MAX_WARNS_SHOWN]:
-        block = (f"**Warn #{warn_id}** · by {mod_name} · {date}\n"
-                 f"{reason[:WARN_REASON_CAP]}")
+        block = (f"**#{warn_id}** · {reason[:WARN_REASON_CAP]}\n"
+                 f"-# {icon('i_shield')} {mod_name} · {icon('i_calendar')} {date}")
         if used + len(block) > TEXT_BUDGET:
             break
         container.add_text(block)
@@ -116,7 +122,7 @@ def warnings_card(user, entries, total=None):
     if shown < total:
         container.add_separator(divider=False)
         container.add_text(f"-# {total - shown} more warning(s) not shown.")
-    return view
+    return v
 
 
 class Moderation(commands.Cog):
@@ -146,7 +152,7 @@ class Moderation(commands.Cog):
             await self._log(
                 title="Slowmode Changed",
                 description=f"{ctx.channel.mention} slowmode → **{seconds}s**",
-                color=0x3498db,
+                icon_name="i_snail",
                 moderator=ctx.author,
                 fields=[("Channel", ctx.channel.mention)],
             )
@@ -170,7 +176,7 @@ class Moderation(commands.Cog):
             await self._log(
                 title="Say Command",
                 description=f"Message sent in {channel.mention}",
-                color=0x9b59b6,
+                icon_name="i_chat",
                 moderator=ctx.author,
                 fields=[("Content", message[:1024])],
             )
@@ -196,7 +202,7 @@ class Moderation(commands.Cog):
             await self._log(
                 title="Nickname Changed",
                 description=f"{member.mention}'s nickname was changed.",
-                color=0xf1c40f,
+                icon_name="i_tag",
                 moderator=ctx.author,
                 target=member,
                 fields=[("Before", old_nick), ("After", nick)],
@@ -222,7 +228,7 @@ class Moderation(commands.Cog):
             await self._log(
                 title="Member Kicked",
                 description=f"**{member}** ({member.id}) was kicked.",
-                color=0xe67e22,
+                icon_name="i_boot",
                 moderator=ctx.author,
                 target=member,
                 fields=[("Reason", reason)],
@@ -257,7 +263,7 @@ class Moderation(commands.Cog):
             await self._log(
                 title="Member Muted",
                 description=f"**{member}** ({member.id}) was timed out.",
-                color=0xe74c3c,
+                icon_name="i_mute",
                 moderator=ctx.author,
                 target=member,
                 fields=[("Duration", human), ("Reason", reason)],
@@ -280,7 +286,7 @@ class Moderation(commands.Cog):
             await self._log(
                 title="Member Unmuted",
                 description=f"**{member}** ({member.id}) timeout removed.",
-                color=0x2ecc71,
+                icon_name="i_voice",
                 moderator=ctx.author,
                 target=member,
                 fields=[("Reason", reason)],
@@ -316,7 +322,7 @@ class Moderation(commands.Cog):
             await self._log(
                 title="Member Banned",
                 description=f"**{member}** ({member.id}) was banned.",
-                color=0xe74c3c,
+                icon_name="i_hammer",
                 moderator=ctx.author,
                 target=member,
                 fields=[("Reason", reason)],
@@ -341,11 +347,11 @@ class Moderation(commands.Cog):
             query.execute(sql, (member.id, reason, ctx.author.id, date_str))
             con.commit()
 
-            await ctx.respond(view=warn_card(member, ctx.author, reason))
+            await ctx.respond(view=warn_card(member, ctx.author, reason), allowed_mentions=discord.AllowedMentions.none())
             await self._log(
                 title="Member Warned",
                 description=f"**{member}** ({member.id}) was warned.",
-                color=0xf39c12,
+                icon_name="i_warn",
                 moderator=ctx.author,
                 target=member,
                 fields=[("Reason", reason)],
@@ -392,7 +398,7 @@ class Moderation(commands.Cog):
             await self._log(
                 title="Warning Cleared",
                 description=f"Warning(s) cleared from **{member}** ({member.id}).",
-                color=0x1abc9c,
+                icon_name="i_eraser",
                 moderator=ctx.author,
                 target=member,
                 fields=[("Cleared", cleared), ("Reason", reason)],
@@ -456,7 +462,7 @@ class Moderation(commands.Cog):
             await self._log(
                 title="Messages Purged",
                 description=f"**{len(deleted)}** messages purged in {ctx.channel.mention}.",
-                color=0x95a5a6,
+                icon_name="i_broom",
                 moderator=ctx.author,
                 fields=[("Channel", ctx.channel.mention), ("Requested", str(limit))],
             )

@@ -8,31 +8,33 @@ from discord.ext import commands
 from discord.ext.commands import Cog
 from discord.ext.commands import command
 from discord.commands import slash_command,SlashCommandGroup,permissions,Option
+from ui import icon, card, view
 
 # Components V2 has no embed fields, so both cards are hand-laid text.
 
+def _when(moment):
+	return f"<t:{int(moment.timestamp())}:D> · <t:{int(moment.timestamp())}:R>" if moment else "Unknown"
+
+
 def user_info_card(target):
-	view = discord.ui.DesignerView(timeout=None)
-	container = discord.ui.Container(color=target.colour)
+	container = card()
 	container.add_section(
-		discord.ui.TextDisplay(f"### {target}\n`{target.id}`"),
+		discord.ui.TextDisplay(f"## {icon('i_user')} {target.display_name}\n-# {target} · `{target.id}`"),
 		accessory=discord.ui.Thumbnail(target.display_avatar.url))
 	container.add_separator(divider=True)
-	container.add_text(
-		f"**Top role** · {target.top_role.mention}\n"
-		f"**Status** · {target.status}\n"
-		f"**Activity** · {target.activity.name if target.activity else 'None'}\n"
-		f"**Bot** · {'Yes' if target.bot else 'No'}\n"
-		f"**Boosted** · {'Yes' if target.premium_since else 'No'}")
-	container.add_separator(divider=False)
-	container.add_text(
-		f"**Created at** · {target.created_at.strftime('%d/%m/%Y %H:%M:%S')}\n"
-		f"**Joined at** · "
-		f"{target.joined_at.strftime('%d/%m/%Y %H:%M:%S') if target.joined_at else 'Unknown'}")
-	container.add_separator(divider=False)
-	container.add_text(f"-# [Avatar]({target.display_avatar.url})")
-	view.add_item(container)
-	return view
+	container.add_text(f"{icon('i_role')} **Top role** · {target.top_role.mention}")
+	activity = f" · {target.activity.name}" if target.activity and target.activity.name else ""
+	container.add_text(f"{icon('i_activity')} **Status** · {target.status}{activity}")
+	if target.premium_since:
+		container.add_text(f"{icon('i_gem')} **Boosting** · since {_when(target.premium_since)}")
+	if target.bot:
+		container.add_text(f"{icon('i_robot')} **Bot account**")
+	container.add_separator(divider=True)
+	container.add_text(f"{icon('i_calendar')} **Created** · {_when(target.created_at)}")
+	container.add_text(f"{icon('i_door_in')} **Joined** · {_when(getattr(target, 'joined_at', None))}")
+	container.add_separator(divider=True)
+	container.add_text(f"-# {icon('i_image')} [Avatar]({target.display_avatar.url})")
+	return view(container)
 
 
 def server_info_card(guild, viewer):
@@ -51,13 +53,8 @@ def server_info_card(guild, viewer):
 	for channel in guild.voice_channels:
 		voice += 1
 
-	icon_link = f"[Click Here]({guild.icon.url})" if guild.icon else "None"
-	banner_link = f"[Click Here]({guild.banner.url})" if guild.banner else "None"
-
-	view = discord.ui.DesignerView(timeout=None)
-	container = discord.ui.Container()
-	head = discord.ui.TextDisplay(
-		f"### <:verified:884020441373605958> {guild.name}\nServer information")
+	container = card()
+	head = discord.ui.TextDisplay(f"## {icon('i_server_icon')} {guild.name}\n-# Server information")
 	if guild.icon:
 		container.add_section(head, accessory=discord.ui.Thumbnail(guild.icon.url))
 	else:
@@ -65,43 +62,38 @@ def server_info_card(guild, viewer):
 
 	if guild.description:
 		container.add_separator(divider=True)
-		container.add_text(
-			f"<:notepad:884023914701922334> **Description**\n{guild.description}")
+		container.add_text(f"{icon('i_sparkles')} {guild.description}")
+
+	container.add_separator(divider=True)
+	container.add_text(f"{icon('i_crown')} **Owner** · {guild.owner} · `{guild.owner_id}`")
+	container.add_text(f"{icon('i_id')} **Server ID** · `{guild.id}`")
+	container.add_text(f"{icon('i_gem')} **Boosts** · {guild.premium_subscription_count} · level {guild.premium_tier}")
+	container.add_text(f"{icon('i_shield')} **Verification** · {guild.verification_level}")
+
+	container.add_separator(divider=True)
+	container.add_text(f"{icon('i_calendar')} **Created** · {_when(guild.created_at)}")
+	container.add_text(f"{icon('i_door_in')} **You joined** · {_when(getattr(viewer, 'joined_at', None))}")
 
 	container.add_separator(divider=True)
 	container.add_text(
-		f"<:hyphen:884022484595253248> **Miscellaneous**\n"
-		f"Server ID: **{guild.id}**\n"
-		f"Server Icon: {icon_link}\n"
-		f"Server Banner: {banner_link}\n"
-		f"Server Owner: **{guild.owner} (`{guild.owner_id}`)**\n"
-		f"Server Boosts: **{guild.premium_subscription_count} Boosts**\n"
-		f"Verification Level: **{guild.verification_level}**")
-
-	container.add_separator(divider=True)
+		f"{icon('i_channel')} **Channels** · {len(guild.channels)} · "
+		f"{icon('i_chat')} {text} · {icon('i_voice')} {voice} · {icon('i_megaphone')} {announcement}")
 	container.add_text(
-		f"<:remind:884031965320331275> **Dates**\n"
-		f"Created At: **{guild.created_at.strftime('%d/%m/%Y %H:%M:%S')}**\n"
-		f"Joined At: **{viewer.joined_at.strftime('%d/%m/%Y %H:%M:%S') if viewer.joined_at else 'Unknown'}**")
+		f"{icon('i_members')} **Members** · {guild.member_count} · "
+		f"<:online:884034069967556618> {statuses['online']} "
+		f"<:idle:884034313119748106> {statuses['idle']} "
+		f"<:dnd:884034275777847346> {statuses['dnd']} "
+		f"<:offline:884034380048257074> {statuses['offline']}")
 
-	container.add_separator(divider=True)
-	container.add_text(
-		f"<:folder:884021905043095583> **Channels**\n"
-		f"Total Channels: **{len(guild.channels)}**\n"
-		f"<:channel:884022113013481502> **{text}** "
-		f"<:voice:884022216512110612> **{voice}** "
-		f"<:announcement:884022180927668234> **{announcement}**")
-
-	container.add_separator(divider=False)
-	container.add_text(
-		f"<:member:884023021373882418> **Members**\n"
-		f"Total Members: **{guild.member_count}**\n"
-		f"<:online:884034069967556618> **{statuses['online']}** "
-		f"<:idle:884034313119748106> **{statuses['idle']}** "
-		f"<:dnd:884034275777847346> **{statuses['dnd']}** "
-		f"<:offline:884034380048257074> **{statuses['offline']}**")
-	view.add_item(container)
-	return view
+	links = []
+	if guild.icon:
+		links.append(f"[Icon]({guild.icon.url})")
+	if guild.banner:
+		links.append(f"[Banner]({guild.banner.url})")
+	if links:
+		container.add_separator(divider=True)
+		container.add_text(f"-# {icon('i_image')} " + " · ".join(links))
+	return view(container)
 
 
 class Info(Cog):
@@ -129,7 +121,7 @@ class Info(Cog):
 	@slash_command(description="Check information regarding a user")
 	async def user_info(self, ctx, target:Option(discord.Member,"Member whose info you wanted to check",required=False)):
 		if target==None:target=ctx.author
-		await ctx.respond(view=user_info_card(target))
+		await ctx.respond(view=user_info_card(target), allowed_mentions=discord.AllowedMentions.none())
 
 	@slash_command(description="Check the server's info")
 	async def server_info(self, ctx):

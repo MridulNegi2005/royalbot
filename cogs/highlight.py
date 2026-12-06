@@ -7,46 +7,45 @@ from discord.ext.commands.cog import Cog
 import psycopg2
 from porter2stemmer import Porter2Stemmer
 from main import query,con
+from ui import icon, card, view
 from discord.commands import slash_command,SlashCommandGroup,permissions,Option
 
 TEXT_BUDGET = 3600
 
 
-def _view(color):
-    view = discord.ui.DesignerView(timeout=None)
-    container = discord.ui.Container(color=color)
-    view.add_item(container)
-    return view, container
+def _view():
+    container = card()
+    return view(container), container
 
 
-def notice_card(title, description, color):
-    view, container = _view(color)
-    container.add_text(f"### {title}\n{description}"[:TEXT_BUDGET])
-    return view
+def notice_card(title, description, icon_name="i_bell"):
+    v, container = _view()
+    container.add_text(f"### {icon(icon_name)} {title}\n{description}"[:TEXT_BUDGET])
+    return v
 
 
 def list_card(member, heading, lines):
-    view, container = _view(0xe83535)
+    v, container = _view()
     container.add_section(
-        discord.ui.TextDisplay(f"### {heading}\n{member.display_name}"),
+        discord.ui.TextDisplay(f"## {icon('i_bell')} {heading}\n-# {member.display_name}"),
         accessory=discord.ui.Thumbnail(member.display_avatar.url))
     container.add_separator(divider=True)
-    container.add_text(("\n".join(lines) or "None.")[:TEXT_BUDGET])
-    return view
+    container.add_text(("\n".join(f"· {line}" for line in lines) or "None.")[:TEXT_BUDGET])
+    return v
 
 
 def highlight_dm_card(message, hl, lines):
     """The DM used to carry content and an embed together. V2 allows only one, so
     the whole notification lives in the container."""
-    view, container = _view(0xe31b1b)
+    v, container = _view()
     container.add_text(
-        f"### “{hl}”\nIn **{message.guild.name}** <#{message.channel.id}> "
-        f"you were mentioned with this highlighted word.")
+        f"### {icon('i_bell')} “{hl}”\n"
+        f"-# {icon('i_server_icon')} {message.guild.name} · <#{message.channel.id}>")
     container.add_separator(divider=True)
     container.add_text(("\n".join(lines) or "-# No context available.")[:TEXT_BUDGET])
     container.add_separator(divider=True)
-    container.add_text(f"-# [Jump to message]({message.jump_url})")
-    return view
+    container.add_text(f"-# {icon('i_link')} [Jump to message]({message.jump_url})")
+    return v
 
 
 class highlight(commands.Cog):
@@ -98,9 +97,9 @@ class highlight(commands.Cog):
             self.con.commit()
             await self.refresh_watchlist()
             await ctx.send(view=notice_card(
-                "Highlight Created",
+                "Highlight created",
                 f'I will DM you whenever someone mentions the word "{word}"',
-                ctx.author.color))
+                "i_ok"))
         elif action.lower() == 'remove':
             if word == None:
                 await ctx.send("Pls Specify word to be deleted!!",delete_after=5.0)
@@ -111,9 +110,9 @@ class highlight(commands.Cog):
             self.con.commit()
             await self.refresh_watchlist()
             await ctx.send(view=notice_card(
-                "Highlight Deleted",
-                f'Successfully removed the word "{word}" from your highlighted words',
-                ctx.author.color))
+                "Highlight removed",
+                f'You will no longer be notified about "{word}"',
+                "i_trash"))
         elif action.lower() == 'list':
             sql = 'SELECT "keyword" FROM highlight WHERE "user" = %s'
             self.query.execute(sql,(ctx.author.id,))

@@ -14,6 +14,7 @@ from PIL import Image, ImageFont, ImageDraw, ImageFilter,ImageOps
 import numpy as np
 import io,requests
 from easy_pil import Editor, Canvas, load_image_async, Font,Text
+from ui import icon, card, view, compact, rank_badge
 
 # ─── DATABASE CONFIG ─────────────────────────────────────────
 import os
@@ -34,14 +35,12 @@ DSN = f"dbname={os.getenv('POSTGRES_DB')} user={os.getenv('POSTGRES_USER')} pass
 TEXT_BUDGET = 3600
 
 
-def image_card(text, filename, color=None):
-    view = discord.ui.DesignerView(timeout=None)
-    container = discord.ui.Container(color=color)
+def image_card(text, filename):
+    container = card()
     if text:
         container.add_text(text[:TEXT_BUDGET])
     container.add_gallery(discord.MediaGalleryItem(f"attachment://{filename}"))
-    view.add_item(container)
-    return view
+    return view(container)
 
 
 class BoardData:
@@ -88,12 +87,12 @@ class BoardView(discord.ui.DesignerView):
         super().__init__(timeout=180, disable_on_timeout=True)
         total = len(data.pages)
         page = max(0, min(page, total - 1))
-        container = discord.ui.Container()
-        container.add_text("### Leaderboard")
+        container = card()
+        container.add_text(f"## {icon('i_trophy')} Leaderboard\n-# Chat levels in Cosmic's Universe")
         container.add_separator(divider=True)
         container.add_text(data.pages[page][:TEXT_BUDGET] or "Nobody has earned XP yet.")
         container.add_separator(divider=True)
-        container.add_text(f"-# {page + 1}/{total} • Your rank : {data.rank}")
+        container.add_text(f"-# Page {page + 1} of {total} · your rank #{data.rank}")
         if total > 1:
             container.add_item(BoardControls(data, page))
         self.add_item(container)
@@ -126,7 +125,7 @@ class levelling(commands.Cog):
         Only available to admins for testing.
         """
         # Send the rank cards image (ephemeral)
-        await ctx.respond(view=image_card("### Rank cards","Rank_Cards.png"),
+        await ctx.respond(view=image_card(f"### {icon('i_image')} Rank cards","Rank_Cards.png"),
                           file=discord.File('cogs/assests/Rank_Cards.png'), ephemeral=False)
 
         # Fetch user XP and theme info
@@ -167,11 +166,11 @@ class levelling(commands.Cog):
                 self.user_xp = user_xp
                 self.ctx = ctx
 
-                container = discord.ui.Container()
+                container = card()
                 container.add_text(
                     f"{note + chr(10) if note else ''}"
-                    f"Your current level: **{user_level}** | XP: **{user_xp}**\n"
-                    "Select a theme or toggle overlay below.")
+                    f"{icon('i_chart')} **Level {user_level}** · {compact(user_xp)} XP\n"
+                    "-# Pick a theme or toggle the overlay below.")
                 container.add_gallery(discord.MediaGalleryItem("attachment://Level.png"))
 
                 theme_buttons = []
@@ -717,14 +716,15 @@ class levelling(commands.Cog):
             rank+=1
             if x == ctx.author.id:break
         for i in self.lb1.keys():
-            try:
-                user = ctx.guild.get_member(i)
-                name = f"**{user.display_name}**"
-            except:name=f"**User not in the server**({i})"
+            member = ctx.guild.get_member(i)
+            name = f"**{discord.utils.escape_markdown(member.display_name)}**" if member else f"**Left the server** `{i}`"
             if count>=10:
                 desc.append("")
                 count = 0
-            desc[int(first/10)]+=f"❯`{int(first+1)}` {name}\n　└─{self.lb1[i]}\n"
+            you = " · you" if i == ctx.author.id else ""
+            xp = self.lb1[i]
+            desc[int(first/10)]+=(f"{rank_badge(first+1)} {name}{you}\n"
+                                  f"-# Level {int(0.2*math.sqrt(xp))} · {compact(xp)} XP\n")
             count+=1
             first+=1
         await ctx.send_followup(view=BoardView(BoardData(desc,ctx.author.id,rank)))

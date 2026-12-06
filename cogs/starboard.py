@@ -4,6 +4,7 @@ import discord
 from discord.ext.commands.cog import Cog
 import psycopg2
 from main import query,con
+from ui import icon, card, view
 from discord.commands import slash_command,SlashCommandGroup,permissions,Option
 
 STARBOARD_CHANNEL = 899903267868389386
@@ -34,11 +35,11 @@ def star_card(message, star, names=()):
     for sticker in message.stickers:
         body += f"\n[sticker: {sticker.name}]({sticker.url})"
 
-    view = discord.ui.DesignerView(timeout=None)
-    container = discord.ui.Container(color=0x2f3136)
+    container = card()
     container.add_section(
         discord.ui.TextDisplay(
-            f"**{star}** ⭐ **|** <#{message.channel.id}>\n**{message.author.name}**"),
+            f"### {icon('i_star')} {star} · {message.author.display_name}\n"
+            f"-# {icon('i_channel')} <#{message.channel.id}>"),
         accessory=discord.ui.Thumbnail(message.author.display_avatar.url))
     if body.strip():
         container.add_separator(divider=True)
@@ -47,11 +48,8 @@ def star_card(message, star, names=()):
         container.add_gallery(
             *[discord.MediaGalleryItem(f"attachment://{n}") for n in names[:10]])
     container.add_separator(divider=True)
-    container.add_text(
-        f"**[➜ Click to jump to this message]({message.jump_url})**\n"
-        f"-# Cosmic's Universe")
-    view.add_item(container)
-    return view
+    container.add_text(f"-# {icon('i_link')} [Jump to message]({message.jump_url}) · Cosmic's Universe")
+    return view(container)
 
 
 class starboard(commands.Cog):
