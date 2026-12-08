@@ -59,6 +59,12 @@ SCHEMA = [
         messages INTEGER NOT NULL DEFAULT 0, words INTEGER NOT NULL DEFAULT 0,
         attachments INTEGER NOT NULL DEFAULT 0, replies INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (guild_id, user_id, day))""",
+    *[f"ALTER TABLE chat_daily ADD COLUMN IF NOT EXISTS {column} INTEGER NOT NULL DEFAULT 0"
+      for column in ("images", "videos", "gifs", "stickers", "links", "emojis", "mentions", "mentioned",
+                     "voice_notes", "edits")],
+    """CREATE TABLE IF NOT EXISTS chat_emojis (
+        guild_id BIGINT NOT NULL, month DATE NOT NULL, emoji TEXT NOT NULL,
+        count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (guild_id, month, emoji))""",
     """CREATE TABLE IF NOT EXISTS chat_channels (
         guild_id BIGINT NOT NULL, channel_id BIGINT NOT NULL, day DATE NOT NULL,
         messages INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (guild_id, channel_id, day))""",

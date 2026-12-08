@@ -3,10 +3,11 @@ plus a daily card when someone sets a new server record. Admins pick the channel
 /recap here. Chat is counted only in servers with a recap channel, and only counts are
 stored, never message text."""
 import asyncio
-from collections import defaultdict
+from collections import Counter, defaultdict
 import datetime
 import io
 import logging
+import re
 
 import discord
 from discord.ext import commands, tasks
@@ -19,6 +20,48 @@ CHAT_GAP = 15 * 60
 REPLY_WINDOW = 120
 MIN_CHAT_SESSION = (10, 2)
 logger = logging.getLogger(__name__)
+
+CHAT_COLUMNS = ("messages", "words", "attachments", "images", "videos", "gifs", "stickers", "links",
+                "emojis", "mentions", "mentioned", "voice_notes", "replies", "edits")
+EMOJI = re.compile(r"<a?:\w+:\d+>|[\U0001F300-\U0001F3FA\U0001F400-\U0001FAFF☀-➿]")
+LINK = re.compile(r"https?://\S+")
+GIF_SITES = ("tenor.com", "giphy.com")
+AWARDS = [
+    ("images", "i_camera", "Photographer", "photos"),
+    ("gifs", "i_image", "GIF master", "GIFs"),
+    ("videos", "i_camera", "Video maker", "videos"),
+    ("stickers", "i_tag", "Sticker fan", "stickers"),
+    ("voice_notes", "vc_mic", "Voice-note fan", "voice notes"),
+    ("links", "i_link", "Link sharer", "links"),
+    ("emojis", "i_party", "Emoji lover", "emojis"),
+    ("mentioned", "i_bell", "Most mentioned", "mentions"),
+    ("mentions", "i_megaphone", "Pinger", "mentions sent"),
+    ("replies", "i_chat", "Best replier", "replies"),
+    ("edits", "i_eraser", "Typo fixer", "edits"),
+]
+AWARD_COLUMNS = [column for column, *_ in AWARDS] + ["words", "messages"]
+
+
+def media_counts(message):
+    counts = Counter(messages=1, words=len(message.content.split()))
+    voice = getattr(message.flags, "is_voice_message", False)
+    for attachment in message.attachments:
+        kind = (attachment.content_type or "").split(";")[0]
+        counts["attachments"] += 1
+        if voice:
+            counts["voice_notes"] += 1
+        elif kind == "image/gif" or attachment.filename.lower().endswith(".gif"):
+            counts["gifs"] += 1
+        elif kind.startswith("image/"):
+            counts["images"] += 1
+        elif kind.startswith("video/"):
+            counts["videos"] += 1
+    counts["stickers"] = len(message.stickers)
+    for link in LINK.findall(message.content):
+        counts["gifs" if any(site in link for site in GIF_SITES) else "links"] += 1
+    counts["emojis"] = len(EMOJI.findall(message.content))
+    counts["mentions"] = len({m.id for m in message.mentions if not m.bot and m.id != message.author.id})
+    return counts
 
 RECORDS = {
     "game_day": ("i_activity", "Most gaming in one day"),
@@ -69,7 +112,8 @@ class Recap(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.channels = {}
-        self.chat = defaultdict(lambda: [0, 0, 0, 0])
+        self.chat = defaultdict(Counter)
+        self.emojis = defaultdict(int)
         self.channel_counts = defaultdict(int)
         self.hours = defaultdict(int)
         self.pairs = defaultdict(int)
@@ -104,16 +148,18 @@ class Recap(commands.Cog):
         at = message.created_at.astimezone(stats.IST)
         day, month = at.date(), stats.month_of(at.date())
         counts = self.chat[guild, author, day]
-        counts[0] += 1
-        counts[1] += len(message.content.split())
-        counts[2] += len(message.attachments) + len(message.stickers)
+        counts.update(media_counts(message))
+        for person in {m.id for m in message.mentions if not m.bot and m.id != author}:
+            self.chat[guild, person, day]["mentioned"] += 1
+        for emoji in EMOJI.findall(message.content):
+            self.emojis[guild, month, emoji] += 1
         self.channel_counts[guild, channel, day] += 1
         self.hours[guild, author, month, at.hour] += 1
 
         partner = None
         reference = message.reference.resolved if message.reference else None
         if isinstance(reference, discord.Message) and not reference.author.bot:
-            counts[3] += 1
+            counts["replies"] += 1
             partner = reference.author.id
         else:
             previous = self.last_message.get(channel)
@@ -141,6 +187,14 @@ class Recap(commands.Cog):
                                            session["messages"], len(session["people"])))
 
     @commands.Cog.listener()
+    async def on_message_edit(self, before, after):
+        if after.author.bot or before.content == after.content or not self.tracking(after.guild):
+            return
+        if not after.channel.permissions_for(after.guild.default_role).read_messages:
+            return
+        self.chat[after.guild.id, after.author.id, stats.today()]["edits"] += 1
+
+    @commands.Cog.listener()
     async def on_reaction_add(self, reaction, user):
         message = reaction.message
         if user.bot or not self.tracking(message.guild):
@@ -158,13 +212,15 @@ class Recap(commands.Cog):
                     del self.chat_sessions[channel]
                     self.finish_chat(channel, session)
             batches = [
-                ("""INSERT INTO chat_daily (guild_id, user_id, day, messages, words, attachments, replies)
-                    SELECT * FROM unnest(%s::bigint[], %s::bigint[], %s::date[], %s::int[], %s::int[], %s::int[], %s::int[])
+                (f"""INSERT INTO chat_daily (guild_id, user_id, day, {', '.join(CHAT_COLUMNS)})
+                    SELECT * FROM unnest(%s::bigint[], %s::bigint[], %s::date[]{', %s::int[]' * len(CHAT_COLUMNS)})
                     ON CONFLICT (guild_id, user_id, day) DO UPDATE SET
-                    messages = chat_daily.messages + EXCLUDED.messages, words = chat_daily.words + EXCLUDED.words,
-                    attachments = chat_daily.attachments + EXCLUDED.attachments,
-                    replies = chat_daily.replies + EXCLUDED.replies""",
-                 [(*key, *value) for key, value in self.chat.items()]),
+                    {', '.join(f'{c} = chat_daily.{c} + EXCLUDED.{c}' for c in CHAT_COLUMNS)}""",
+                 [(*key, *(value[c] for c in CHAT_COLUMNS)) for key, value in self.chat.items()]),
+                ("""INSERT INTO chat_emojis (guild_id, month, emoji, count)
+                    SELECT * FROM unnest(%s::bigint[], %s::date[], %s::text[], %s::int[])
+                    ON CONFLICT (guild_id, month, emoji) DO UPDATE SET count = chat_emojis.count + EXCLUDED.count""",
+                 [(*key, value) for key, value in self.emojis.items()]),
                 ("""INSERT INTO chat_channels (guild_id, channel_id, day, messages)
                     SELECT * FROM unnest(%s::bigint[], %s::bigint[], %s::date[], %s::int[])
                     ON CONFLICT (guild_id, channel_id, day) DO UPDATE SET messages = chat_channels.messages + EXCLUDED.messages""",
@@ -186,7 +242,7 @@ class Recap(commands.Cog):
                     SELECT * FROM unnest(%s::bigint[], %s::bigint[], %s::timestamptz[], %s::timestamptz[], %s::int[], %s::int[])""",
                  list(self.finished_sessions)),
             ]
-            for store in (self.chat, self.channel_counts, self.hours, self.pairs, self.reactions,
+            for store in (self.chat, self.emojis, self.channel_counts, self.hours, self.pairs, self.reactions,
                           self.finished_sessions):
                 store.clear()
             for sql, rows in batches:
@@ -325,7 +381,47 @@ class Recap(commands.Cog):
         if liked and liked[1]:
             lines.append(f"{icon('i_star')} **Most reactions** · {mention(liked[0])} · {liked[1]:,}")
         if poster and poster[1]:
-            lines.append(f"{icon('i_image')} **Most pictures and stickers** · {mention(poster[0])} · {poster[1]:,}")
+            lines.append(f"{icon('i_inbox')} **Most files shared** · {mention(poster[0])} · {poster[1]:,}")
+        return "\n".join(lines)
+
+    async def chat_awards(self, guild, first, last, yearly=False):
+        g, days, months = guild.id, (first, last), (stats.month_of(first), stats.month_of(last))
+        totals, emojis, owl, bird = await asyncio.gather(
+            stats.fetchall(f"SELECT user_id, {', '.join(f'SUM({c})' for c in AWARD_COLUMNS)} FROM chat_daily "
+                           "WHERE guild_id = %s AND day BETWEEN %s AND %s GROUP BY user_id", (g, *days)),
+            stats.fetchall("SELECT emoji, SUM(count) s FROM chat_emojis WHERE guild_id = %s AND month BETWEEN %s AND %s "
+                           "GROUP BY emoji ORDER BY s DESC LIMIT 5", (g, *months)),
+            stats.fetchone("SELECT user_id, SUM(messages) s FROM chat_hours WHERE guild_id = %s AND month BETWEEN %s AND %s "
+                           "AND hour < 5 GROUP BY user_id ORDER BY s DESC LIMIT 1", (g, *months)),
+            stats.fetchone("SELECT user_id, SUM(messages) s FROM chat_hours WHERE guild_id = %s AND month BETWEEN %s AND %s "
+                           "AND hour BETWEEN 5 AND 8 GROUP BY user_id ORDER BY s DESC LIMIT 1", (g, *months)))
+        if not totals:
+            return None
+        lines = []
+        for index, (column, emoji, label, unit) in enumerate(AWARDS):
+            uid, amount = max(((row[0], row[index + 1]) for row in totals), key=lambda item: item[1])
+            if amount:
+                lines.append(f"{icon(emoji)} **{label}** · {mention(uid)} · {amount:,} {unit}")
+        messages_at = AWARD_COLUMNS.index("messages") + 1
+        writers = [(row[0], row[AWARD_COLUMNS.index("words") + 1] / row[messages_at])
+                   for row in totals if row[messages_at] >= 50]
+        if writers:
+            uid, average = max(writers, key=lambda item: item[1])
+            lines.append(f"{icon('i_pencil')} **Essay writer** · {mention(uid)} · {average:.0f} words a message")
+        if owl and owl[1] >= 20:
+            lines.append(f"{icon('i_weather')} **Chat night owl** · {mention(owl[0])} · {owl[1]:,} messages after midnight")
+        if bird and bird[1] >= 20:
+            lines.append(f"{icon('i_sparkles')} **Early bird** · {mention(bird[0])} · {bird[1]:,} messages before 9 am")
+        if yearly:
+            streak = await stats.fetchone("""
+                SELECT user_id, COUNT(*) c FROM (
+                    SELECT user_id, day - (ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY day))::int AS run
+                    FROM chat_daily WHERE guild_id = %s AND day BETWEEN %s AND %s AND messages > 0) d
+                GROUP BY user_id, run ORDER BY c DESC LIMIT 1""", (g, *days))
+            if streak and streak[1] >= 3:
+                lines.append(f"{icon('vc_streak')} **Longest chat streak** · {mention(streak[0])} · {streak[1]} days in a row")
+        if emojis:
+            lines.append(f"\n**Top emojis** · " + " ".join(f"{emoji} {count:,}" for emoji, count in emojis))
         return "\n".join(lines)
 
     async def voice_chart(self, guild, labels, ranges):
@@ -351,7 +447,8 @@ class Recap(commands.Cog):
             limit = 10 if yearly else 5
             sections = [("Voice", await self.voice_section(guild, first, last, limit, True)),
                         ("Games", await self.game_section(guild, first, last, limit, yearly)),
-                        ("Chat", await self.chat_section(guild, first, last, limit))]
+                        ("Chat", await self.chat_section(guild, first, last, limit)),
+                        ("Chat awards", await self.chat_awards(guild, first, last, yearly))]
             if yearly:
                 months = [datetime.date(first.year, m, 1) for m in range(1, 13)]
                 ends = [(m.replace(month=m.month + 1) if m.month < 12 else m.replace(year=m.year + 1, month=1))
