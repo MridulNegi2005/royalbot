@@ -21,6 +21,9 @@ FALLBACK = {
     "i_trash": "🗑️", "i_pencil": "✏️", "i_door_in": "🚪", "i_door_out": "🚶", "i_image": "🖼️",
     "i_camera": "📷", "i_abacus": "🧮", "i_party": "🎉", "i_down": "⬇️", "i_up": "⬆️",
     "vc_time": "⏱️", "vc_mic": "🎤", "vc_stream": "📺", "vc_sessions": "🎧", "vc_streak": "🔥",
+    "r1": "🥇", "r2": "🥈", "r3": "🥉",
+    "nav_first": "⏮️", "nav_prev": "◀️", "nav_next": "▶️", "nav_last": "⏭️",
+    **{f"n{d}": "" for d in range(10)},
 }
 
 _icons = {}
@@ -49,7 +52,13 @@ MEDALS = {1: "🥇", 2: "🥈", 3: "🥉"}
 
 
 def rank_badge(rank):
-    return MEDALS.get(rank, f"`{rank:>2}`")
+    """Medal for the top three, then the rank in digit emojis (11 is n1 n1). Plain
+    numbers until every digit is uploaded, so a half-uploaded set never mixes styles."""
+    if rank in MEDALS:
+        return icon(f"r{rank}")
+    if all(f"n{d}" in _icons for d in range(10)):
+        return "".join(_icons[f"n{d}"] for d in str(rank))
+    return f"`{rank:>2}`"
 
 
 def compact(num):
@@ -71,3 +80,38 @@ def view(*items, timeout=None):
     for item in items:
         v.add_item(item)
     return v
+
+
+class Pager(discord.ui.ActionRow):
+    """First, back, next and last buttons. Only owner_id may turn the page; turn(interaction,
+    page) does the edit. Other users get hint privately."""
+
+    def __init__(self, page, pages, owner_id, turn, hint):
+        super().__init__()
+        self.owner_id, self.turn, self.hint = owner_id, turn, hint
+        last = pages - 1
+        for name, target, disabled in (("nav_first", 0, page == 0), ("nav_prev", page - 1, page == 0),
+                                       ("nav_next", page + 1, page >= last), ("nav_last", last, page >= last)):
+            button = discord.ui.Button(emoji=icon(name), style=discord.ButtonStyle.secondary, disabled=disabled)
+            button.callback = self._press(target)
+            self.add_item(button)
+
+    def _press(self, page):
+        async def callback(interaction):
+            if interaction.user.id != self.owner_id:
+                await interaction.response.send_message(self.hint, ephemeral=True)
+                return
+            await self.turn(interaction, page)
+        return callback
+
+
+def owner_only(owner_id, hint):
+    """Wrap a component callback so only owner_id can use it."""
+    def wrap(func):
+        async def callback(interaction):
+            if interaction.user.id != owner_id:
+                await interaction.response.send_message(hint, ephemeral=True)
+                return
+            await func(interaction)
+        return callback
+    return wrap
