@@ -14,7 +14,7 @@ from PIL import Image, ImageFont, ImageDraw, ImageFilter,ImageOps
 import numpy as np
 import io,requests
 from easy_pil import Editor, Canvas, load_image_async, Font,Text
-from ui import icon, card, view, compact, rank_badge
+from ui import Pager, icon, card, view, compact, rank_badge
 
 # ─── DATABASE CONFIG ─────────────────────────────────────────
 import os
@@ -50,38 +50,6 @@ class BoardData:
         self.rank = rank
 
 
-class BoardControls(discord.ui.ActionRow):
-    def __init__(self, data, page):
-        super().__init__()
-        self.data = data
-        self.page = page
-        last = len(data.pages) - 1
-        self.first.disabled = self.back.disabled = page == 0
-        self.next.disabled = self.last.disabled = page >= last
-
-    async def _turn(self, interaction, page):
-        if interaction.user.id != self.data.owner:
-            await interaction.response.send_message("You can't use this!", ephemeral=True)
-            return
-        await interaction.response.edit_message(view=BoardView(self.data, page))
-
-    @discord.ui.button(emoji='<:fast_backward:918877900109914122>', style=discord.ButtonStyle.grey)
-    async def first(self, button, interaction):
-        await self._turn(interaction, 0)
-
-    @discord.ui.button(emoji='<:backward:918872031796277320>', style=discord.ButtonStyle.gray)
-    async def back(self, button, interaction):
-        await self._turn(interaction, self.page - 1)
-
-    @discord.ui.button(emoji='<:forward:918871999596617790>', style=discord.ButtonStyle.grey)
-    async def next(self, button, interaction):
-        await self._turn(interaction, self.page + 1)
-
-    @discord.ui.button(emoji="<:fast_forward:918872194099077191>", style=discord.ButtonStyle.gray)
-    async def last(self, button, interaction):
-        await self._turn(interaction, len(self.data.pages) - 1)
-
-
 class BoardView(discord.ui.DesignerView):
     def __init__(self, data, page=0):
         super().__init__(timeout=180, disable_on_timeout=True)
@@ -94,7 +62,10 @@ class BoardView(discord.ui.DesignerView):
         container.add_separator(divider=True)
         container.add_text(f"-# Page {page + 1} of {total} · your rank #{data.rank}")
         if total > 1:
-            container.add_item(BoardControls(data, page))
+            async def turn(interaction, target):
+                await interaction.response.edit_message(view=BoardView(data, target))
+                self.stop()
+            container.add_item(Pager(page, total, data.owner, turn, "Run /leaderboard to page through it yourself."))
         self.add_item(container)
 
 

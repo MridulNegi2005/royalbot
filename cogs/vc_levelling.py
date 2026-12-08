@@ -2,13 +2,19 @@ import discord
 from discord.commands import slash_command, Option
 from discord.ext import commands, tasks
 from discord.ext.commands.cog import Cog
+import asyncio
 import math
 import datetime
+import itertools
+from collections import defaultdict
 import time
 import io
 import aiopg
 from PIL import Image, ImageFont, ImageDraw
 from easy_pil import Editor, Canvas, load_image_async
+
+import stats
+from ui import Pager, icon as ui_icon, owner_only, rank_badge
 
 
 # ─── DATABASE CONFIG ─────────────────────────────────────────
@@ -22,7 +28,6 @@ MIC_XP_PER_MIN = 5         # Mic unmuted (replaces base)
 STREAM_BONUS_PER_MIN = 3   # Bonus on top for streaming
 
 PAGE_SIZE = 10
-MEDALS = {1: "🥇", 2: "🥈", 3: "🥉"}
 
 # Sound-wave progress bar, 12 segments left to right: swN is segment N lit, sxN the same
 # segment greyed out, so the wave keeps its shape. Images are in cogs/assests/vcbar;
@@ -105,28 +110,31 @@ def plural(n, word):
 # ─── COMPONENTS V2 CARDS ────────────────────────────────────
 # No colour on the containers: an accent bar is what made the old embeds look like embeds.
 
-def vc_stats_view(user, data, rank, emojis=None):
+VC_PAGES = {
+    "overview": ("Overview", "i_voice"),
+    "records": ("Records", "i_trophy"),
+    "activity": ("Activity", "i_calendar"),
+    "buddies": ("VC buddies", "i_members"),
+}
+NO_PINGS = discord.AllowedMentions.none()
+UTC = datetime.timezone.utc
+
+
+def add_overview(container, data, emojis):
     level, floor, ceiling, ratio = level_progress(data["vc_xp"])
     total = data["total_vc_time"]
 
     def share(part):
         return f" · {part / total * 100:.0f}%" if total else ""
 
-    container = discord.ui.Container()
-    container.add_item(discord.ui.Section(
-        discord.ui.TextDisplay(
-            f"## {discord.utils.escape_markdown(user.display_name)}\n"
-            f"-# Voice level {level} · #{rank} across every server"),
-        accessory=discord.ui.Thumbnail(user.display_avatar.url)))
-    container.add_separator(divider=True)
+    def icon(name):
+        return (emojis or {}).get(name, STAT_ICONS[name])
+
     container.add_text(
         f"**Progress to level {level + 1}**\n"
         f"{progress_bar(ratio, emojis)} {ratio * 100:.0f}%\n"
         f"-# {compact(data['vc_xp'] - floor)} / {compact(ceiling - floor)} XP · "
         f"{compact(data['vc_xp'])} XP total")
-    def icon(name):
-        return (emojis or {}).get(name, STAT_ICONS[name])
-
     # One TextDisplay per stat: inside a single block the emoji are as tall as the
     # line, so the rows touched. Separate blocks get the container's own spacing.
     container.add_separator(divider=True)
@@ -141,9 +149,106 @@ def vc_stats_view(user, data, rank, emojis=None):
         f"{icon('vc_streak')} **Streak** · {plural(data['current_streak'], 'day')}"
         f" · best {plural(data['longest_streak'], 'day')}")
 
-    view = discord.ui.DesignerView(timeout=None)
-    view.add_item(container)
-    return view
+
+def not_started(container, what):
+    container.add_text(f"{ui_icon('i_hourglass')} {what} start on **{stats.START_LABEL}**.\n"
+                       "-# Daily voice time is tracked from the new year.")
+
+
+class VcStatsView(discord.ui.DesignerView):
+    def __init__(self, owner_id):
+        super().__init__(timeout=300, disable_on_timeout=True)
+        self.owner_id = owner_id
+        self.file = None
+
+    @classmethod
+    async def build(cls, cog, owner_id, user, data, rank, page="overview"):
+        self = cls(owner_id)
+        self.cog, self.user, self.data, self.rank, self.page = cog, user, data, rank, page
+        level = vc_level_from_xp(data["vc_xp"])
+        container = discord.ui.Container()
+        container.add_item(discord.ui.Section(
+            discord.ui.TextDisplay(
+                f"## {discord.utils.escape_markdown(user.display_name)}\n"
+                f"-# Voice level {level} · #{rank} across every server"),
+            accessory=discord.ui.Thumbnail(user.display_avatar.url)))
+        container.add_separator(divider=True)
+        if page == "overview":
+            add_overview(container, data, await cog._custom_emojis())
+        else:
+            await getattr(self, f"_{page}")(container)
+        select = discord.ui.Select(options=[
+            discord.SelectOption(label=label, value=value, emoji=ui_icon(emoji), default=value == page)
+            for value, (label, emoji) in VC_PAGES.items()])
+
+        @owner_only(owner_id, "Run /vcstats to open your own card.")
+        async def pick(interaction):
+            view = await VcStatsView.build(cog, owner_id, user, data, rank, select.values[0])
+            await interaction.response.edit_message(
+                view=view, files=[view.file] if view.file else [], attachments=[], allowed_mentions=NO_PINGS)
+            self.stop()
+
+        select.callback = pick
+        row = discord.ui.ActionRow()
+        row.add_item(select)
+        container.add_item(row)
+        self.add_item(container)
+        return self
+
+    async def _records(self, container):
+        if not stats.live():
+            not_started(container, "Records")
+            return
+        session, day, stream_day = await self.cog._vc_records(self.user.id)
+        rows = [
+            ("vc_sessions", "Longest session", session and
+             f"{stats.duration(session[0])} · {stats.date_label(stats.day_of(session[1]))}"),
+            ("vc_time", "Most voice in one day", day and
+             f"{stats.duration(day[1])} · {stats.date_label(day[0])}"),
+            ("vc_stream", "Most streaming in one day", stream_day and stream_day[1] and
+             f"{stats.duration(stream_day[1])} · {stats.date_label(stream_day[0])}"),
+        ]
+        current = self.cog.active_sessions.get(self.user.id)
+        if current:
+            running = (datetime.datetime.utcnow() - current["joined_at"]).total_seconds()
+            rows.append(("i_sparkles", "Current session", stats.duration(running)))
+        for emoji, label, value in rows:
+            container.add_text(f"{ui_icon(emoji)} **{label}**\n{value or '-# Nothing yet'}")
+
+    async def _activity(self, container):
+        if not stats.live():
+            not_started(container, "Activity charts")
+            return
+        days = stats.week_days()
+        per_day = await self.cog._vc_week(self.user.id, days[0])
+        values = [per_day.get(day, (0, 0))[0] for day in days]
+        mic = sum(per_day.get(day, (0, 0))[1] for day in days)
+        total = sum(values)
+        png = await stats.render_bar_chart([f"{day:%a}" for day in days], values,
+                                           value_text=stats.short_duration, highlight=len(days) - 1)
+        self.file = discord.File(io.BytesIO(png), filename="voice_week.png")
+        container.add_item(discord.ui.MediaGallery(discord.MediaGalleryItem("attachment://voice_week.png")))
+        lines = [f"{ui_icon('vc_time')} **This week** · {stats.duration(total)}"]
+        if total:
+            best = max(range(len(days)), key=lambda i: values[i])
+            lines.append(f"{ui_icon('vc_mic')} **Mic on** · {mic / total * 100:.0f}%")
+            lines.append(f"{ui_icon('i_trophy')} **Best day** · {days[best]:%A} · {stats.duration(values[best])}")
+        lines.append(f"{ui_icon('vc_streak')} **Streak** · {plural(self.data['current_streak'], 'day')}")
+        container.add_text("\n".join(lines) + "\n-# Last 7 days, midnight to midnight IST")
+
+    async def _buddies(self, container):
+        if not stats.live():
+            not_started(container, "VC buddies")
+            return
+        rows = await self.cog._vc_buddies(self.user.id)
+        if not rows:
+            container.add_text("No time in voice with other people yet.")
+            return
+        container.add_text("**Who you spend the most voice time with**")
+        container.add_text("\n".join(
+            f"{rank_badge(rank)} **{self.cog._name(uid, self.user.guild)}** · {stats.duration(seconds)}"
+            for rank, (uid, seconds) in enumerate(rows, 1)))
+        container.add_text("-# Time in the same call, both not deafened")
 
 
 class VcBoard:
@@ -158,43 +263,11 @@ class VcBoard:
         start = page * PAGE_SIZE
         out = []
         for rank, (uid, xp) in enumerate(self.rows[start:start + PAGE_SIZE], start=start + 1):
-            badge = MEDALS.get(rank, f"`{rank:>2}`")
+            badge = rank_badge(rank)
             you = " · you" if uid == self.owner_id else ""
             out.append(f"{badge} **{self.resolve(uid)}**{you}\n"
                        f"-# Level {vc_level_from_xp(xp)} · {compact(xp)} XP")
         return out
-
-
-class VcBoardControls(discord.ui.ActionRow):
-    def __init__(self, board, page):
-        super().__init__()
-        self.board = board
-        self.page = page
-        last = board.pages - 1
-        self.first_btn.disabled = self.back_btn.disabled = page == 0
-        self.next_btn.disabled = self.last_btn.disabled = page >= last
-
-    async def _turn(self, interaction, page):
-        if interaction.user.id != self.board.owner_id:
-            await interaction.response.send_message("Run /vcleaderboard yourself to page through it.", ephemeral=True)
-            return
-        await interaction.response.edit_message(view=VcBoardView(self.board, page))
-
-    @discord.ui.button(emoji="⏮", style=discord.ButtonStyle.secondary)
-    async def first_btn(self, button, interaction):
-        await self._turn(interaction, 0)
-
-    @discord.ui.button(emoji="◀", style=discord.ButtonStyle.secondary)
-    async def back_btn(self, button, interaction):
-        await self._turn(interaction, self.page - 1)
-
-    @discord.ui.button(emoji="▶", style=discord.ButtonStyle.secondary)
-    async def next_btn(self, button, interaction):
-        await self._turn(interaction, self.page + 1)
-
-    @discord.ui.button(emoji="⏭", style=discord.ButtonStyle.secondary)
-    async def last_btn(self, button, interaction):
-        await self._turn(interaction, self.board.pages - 1)
 
 
 class VcBoardView(discord.ui.DesignerView):
@@ -202,7 +275,7 @@ class VcBoardView(discord.ui.DesignerView):
         super().__init__(timeout=300)
         page = max(0, min(page, board.pages - 1))
         container = discord.ui.Container()
-        container.add_text("## 🎙️ Voice Leaderboard\n-# Time in voice counts from every server the bot is in")
+        container.add_text(f"## {ui_icon('i_voice')} Voice Leaderboard\n-# Time in voice counts from every server the bot is in")
         container.add_separator(divider=True)
         container.add_text("\n".join(board.lines(page)))
         container.add_separator(divider=True)
@@ -211,7 +284,11 @@ class VcBoardView(discord.ui.DesignerView):
             footer += f" · your rank #{board.owner_rank}"
         container.add_text(footer)
         if board.pages > 1:
-            container.add_item(VcBoardControls(board, page))
+            async def turn(interaction, target):
+                await interaction.response.edit_message(view=VcBoardView(board, target))
+                self.stop()
+            container.add_item(Pager(page, board.pages, board.owner_id, turn,
+                                     "Run /vcleaderboard yourself to page through it."))
         self.add_item(container)
 
 
@@ -231,6 +308,7 @@ class VCLevelling(commands.Cog):
 
         self.custom = {}
         self._custom_checked = 0.0
+        self._pair_tick = None
 
         # Start the XP loop (pool + table creation happens in before_xp_tick)
         self.xp_tick_loop.start()
@@ -345,6 +423,30 @@ class VCLevelling(commands.Cog):
             }
         return None
 
+    def _name(self, uid, guild=None):
+        person = (guild.get_member(uid) if guild else None) or self.bot.get_user(uid)
+        return discord.utils.escape_markdown(person.display_name) if person else "Unknown user"
+
+    async def _vc_records(self, user_id):
+        return await asyncio.gather(
+            stats.fetchone('SELECT seconds, started FROM vc_sessions WHERE user_id = %s '
+                           'ORDER BY seconds DESC LIMIT 1', (user_id,)),
+            stats.fetchone('SELECT day, SUM(seconds) s FROM vc_daily WHERE user_id = %s '
+                           'GROUP BY day ORDER BY s DESC LIMIT 1', (user_id,)),
+            stats.fetchone('SELECT day, SUM(stream) s FROM vc_daily WHERE user_id = %s '
+                           'GROUP BY day ORDER BY s DESC LIMIT 1', (user_id,)))
+
+    async def _vc_week(self, user_id, first_day):
+        return {day: (seconds, mic) for day, seconds, mic in await stats.fetchall(
+            'SELECT day, SUM(seconds), SUM(mic) FROM vc_daily WHERE user_id = %s AND day >= %s GROUP BY day',
+            (user_id, first_day))}
+
+    async def _vc_buddies(self, user_id):
+        return await stats.fetchall("""
+            SELECT CASE WHEN user_a = %(u)s THEN user_b ELSE user_a END other, SUM(seconds) s
+            FROM vc_pairs WHERE user_a = %(u)s OR user_b = %(u)s
+            GROUP BY other ORDER BY s DESC LIMIT 10""", {"u": user_id})
+
     async def _rank_of(self, xp):
         row = await self._db_fetchone('SELECT COUNT(*) + 1 FROM vc_levelling WHERE vc_xp > %s', (xp,))
         return row[0] if row else 1
@@ -380,6 +482,15 @@ class VCLevelling(commands.Cog):
             "xp_carry": 0.0,
         }
 
+    async def _record_session(self, user_id, session, ended):
+        started = max(session["joined_at"].replace(tzinfo=UTC), stats.START)
+        ended = ended.replace(tzinfo=UTC)
+        seconds = int((ended - started).total_seconds())
+        if stats.live(ended) and seconds >= 60:
+            await self._db_execute(
+                'INSERT INTO vc_sessions (guild_id, user_id, started, ended, seconds) VALUES (%s, %s, %s, %s, %s)',
+                (session["guild_id"], user_id, started, ended, seconds))
+
     async def _start_session(self, member, voice_state, now, count_session):
         await self._db_execute(
             'INSERT INTO vc_levelling (user_id, total_sessions) VALUES (%s, %s) '
@@ -390,6 +501,7 @@ class VCLevelling(commands.Cog):
         if old is not None:
             # Joined a call in another server before that server's leave event arrived.
             await self._settle(member.id, old, now)
+            await self._record_session(member.id, old, now)
         if count_session:
             await self._update_streak(member.id)
 
@@ -425,11 +537,26 @@ class VCLevelling(commands.Cog):
             xp = int(exact)
             session["xp_carry"] = exact - xp
 
-        row = await self._db_fetchone(
-            'UPDATE vc_levelling SET total_vc_time = total_vc_time + %s, '
-            'total_mic_time = total_mic_time + %s, total_stream_time = total_stream_time + %s, '
-            'vc_xp = vc_xp + %s WHERE user_id = %s RETURNING vc_xp',
-            (elapsed, mic_secs, stream_secs, xp, user_id))
+        sql = ('UPDATE vc_levelling SET total_vc_time = total_vc_time + %(e)s, '
+               'total_mic_time = total_mic_time + %(m)s, total_stream_time = total_stream_time + %(s)s, '
+               'vc_xp = vc_xp + %(xp)s WHERE user_id = %(uid)s RETURNING vc_xp')
+        local = stats.now()
+        if stats.live(local):
+            sql = f"""WITH totals AS ({sql}),
+                daily AS (INSERT INTO vc_daily (guild_id, user_id, day, seconds, mic, stream)
+                          VALUES (%(g)s, %(uid)s, %(day)s, %(e)s, %(m)s, %(s)s)
+                          ON CONFLICT (guild_id, user_id, day) DO UPDATE SET
+                          seconds = vc_daily.seconds + EXCLUDED.seconds, mic = vc_daily.mic + EXCLUDED.mic,
+                          stream = vc_daily.stream + EXCLUDED.stream),
+                hours AS (INSERT INTO vc_hours (guild_id, user_id, month, hour, seconds)
+                          VALUES (%(g)s, %(uid)s, %(month)s, %(hour)s, %(e)s)
+                          ON CONFLICT (guild_id, user_id, month, hour) DO UPDATE SET
+                          seconds = vc_hours.seconds + EXCLUDED.seconds)
+                SELECT vc_xp FROM totals"""
+        row = await self._db_fetchone(sql, {
+            "e": elapsed, "m": mic_secs, "s": stream_secs, "xp": xp, "uid": user_id,
+            "g": session["guild_id"], "day": local.date(), "month": stats.month_of(local.date()),
+            "hour": local.hour})
 
         if row and xp and member is not None:
             level_after = vc_level_from_xp(row[0])
@@ -468,6 +595,7 @@ class VCLevelling(commands.Cog):
             if session is not None and session["guild_id"] == member.guild.id:
                 del self.active_sessions[member.id]
                 await self._settle(member.id, session, now)
+                await self._record_session(member.id, session, now)
             return
 
         # Joined, joined in another server, or a join the bot missed while reconnecting.
@@ -511,6 +639,7 @@ class VCLevelling(commands.Cog):
     async def xp_tick_loop(self):
         """Every 60 seconds, award XP to eligible users in VC."""
         now = datetime.datetime.utcnow()
+        channels = defaultdict(list)
         for user_id, session in list(self.active_sessions.items()):
             guild = self.bot.get_guild(session["guild_id"])
             member = guild.get_member(user_id) if guild else None
@@ -520,8 +649,29 @@ class VCLevelling(commands.Cog):
                 # loop kept adding voice time for people who were no longer in a call.
                 if self.active_sessions.get(user_id) is session:
                     del self.active_sessions[user_id]
+                    await self._record_session(user_id, session, session["last_tick"])
                 continue
             await self._settle(user_id, session, now, member, voice)
+            if not (voice.self_deaf or voice.deaf):
+                channels[guild.id, voice.channel.id].append(user_id)
+        await self._add_pairs(channels, now)
+
+    async def _add_pairs(self, channels, now):
+        seconds = min(120, int((now - self._pair_tick).total_seconds())) if self._pair_tick else 60
+        self._pair_tick = now
+        local = stats.now()
+        if not stats.live(local) or seconds <= 0:
+            return
+        month = stats.month_of(local.date())
+        rows = [(guild_id, a, b, month, seconds)
+                for (guild_id, _), users in channels.items()
+                for a, b in itertools.combinations(sorted(users), 2)]
+        if rows:
+            await stats.execute("""
+                INSERT INTO vc_pairs (guild_id, user_a, user_b, month, seconds)
+                SELECT * FROM unnest(%s::bigint[], %s::bigint[], %s::bigint[], %s::date[], %s::int[])
+                ON CONFLICT (guild_id, user_a, user_b, month) DO UPDATE SET seconds = vc_pairs.seconds + EXCLUDED.seconds
+            """, [list(column) for column in zip(*rows)])
 
     @xp_tick_loop.error
     async def xp_tick_error(self, error):
@@ -535,6 +685,7 @@ class VCLevelling(commands.Cog):
         await self.bot.wait_until_ready()
         await self._ensure_pool()
         await self._ensure_table()
+        await stats.pool()
         # Pick up everyone already in a call, in every server.
         now = datetime.datetime.utcnow()
         for guild in self.bot.guilds:
@@ -696,7 +847,8 @@ class VCLevelling(commands.Cog):
             return
 
         rank = await self._rank_of(data["vc_xp"])
-        await ctx.send_followup(view=vc_stats_view(user, data, rank, await self._custom_emojis()))
+        view = await VcStatsView.build(self, ctx.author.id, user, data, rank)
+        await ctx.send_followup(view=view, allowed_mentions=NO_PINGS)
 
     @slash_command(description="View VC XP leaderboard!")
     async def vcleaderboard(self, ctx):
