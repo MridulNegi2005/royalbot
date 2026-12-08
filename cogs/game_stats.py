@@ -72,7 +72,7 @@ def playing(member):
 
 
 def table():
-    return TABLE if stats.live() else OLD_TABLE
+    return TABLE if stats.season_live() else OLD_TABLE
 
 
 # ─── CARDS ──────────────────────────────────────────────────
@@ -131,9 +131,9 @@ class GameStatsView(discord.ui.DesignerView):
         self.stop()
 
     def _season_note(self):
-        if stats.live():
+        if stats.season_live():
             return "-# Since 1 January 2027 · Based on visible Discord activity"
-        return (f"-# Counting since December 2026 · Totals reset on {stats.START_LABEL}"
+        return (f"-# Counting since December 2026 · Totals reset on {stats.SEASON_LABEL}"
                 " · Based on visible Discord activity")
 
     async def _overview(self, container):

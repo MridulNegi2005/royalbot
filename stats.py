@@ -1,7 +1,8 @@
 """Shared storage and helpers for game, voice and chat stats.
 
 Days run midnight to midnight IST. Daily rows, sessions, pairs and chat counts are only
-written from START, so every record and recap starts clean on 1 January 2027.
+written from START. Game totals reset at SEASON, and the yearly recap covers whole
+seasons only, so the first one is 2027.
 """
 import asyncio
 import datetime
@@ -12,8 +13,10 @@ import aiopg
 from PIL import Image, ImageDraw, ImageFont
 
 IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
-START = datetime.datetime.fromisoformat(os.getenv("STATS_START", "2027-01-01T00:00:00+05:30"))
-START_LABEL = "1 January 2027"
+START = datetime.datetime.fromisoformat(os.getenv("STATS_START", "2026-12-08T00:00:00+05:30"))
+START_LABEL = "8 December 2026"
+SEASON = datetime.datetime.fromisoformat(os.getenv("STATS_SEASON", "2027-01-01T00:00:00+05:30"))
+SEASON_LABEL = "1 January 2027"
 
 DSN = (f"dbname={os.getenv('POSTGRES_DB')} user={os.getenv('POSTGRES_USER')} "
        f"password={os.getenv('POSTGRES_PASSWORD')} host={os.getenv('POSTGRES_HOST')} "
@@ -140,6 +143,10 @@ def now():
 
 def live(at=None):
     return (at or now()) >= START
+
+
+def season_live(at=None):
+    return (at or now()) >= SEASON
 
 
 def today():

@@ -534,7 +534,8 @@ class Recap(commands.Cog):
                    ("yearly", datetime.date(today.year - 1, 1, 1), datetime.date(today.year - 1, 12, 31)),
                    ("monthly", last_month, this_month - datetime.timedelta(days=1)),
                    ("weekly", this_monday - datetime.timedelta(days=7), this_monday - datetime.timedelta(days=1))]
-        return [(kind, max(first, start), last) for kind, first, last in periods if last >= start]
+        return [(kind, max(first, start), last) for kind, first, last in periods
+                if last >= start and (kind != "yearly" or first >= stats.SEASON.date())]
 
     async def claim(self, guild_id, kind, first):
         row = await stats.fetchone(
@@ -608,9 +609,9 @@ class Recap(commands.Cog):
             f"## {icon('i_ok')} Recaps will post here\n"
             f"- **Weekly**: every Monday at midnight IST · voice and games\n"
             f"- **Monthly**: on the 1st · voice, games and chat\n"
-            f"- **Yearly**: on 1 January · the full year\n"
+            f"- **Yearly**: on 1 January · the full year, first one for 2027\n"
             f"- **New records**: each morning, when someone beats a server best\n"
-            f"-# Tracking starts on {stats.START_LABEL}. Chat is counted only in this server, "
+            f"-# Tracking started on {stats.START_LABEL}. Chat is counted only in this server, "
             "and only counts are kept, never message text."), ephemeral=True)
 
     @recap.command(description="Stop posting recaps in this server")
@@ -636,7 +637,7 @@ class Recap(commands.Cog):
         view, file = await self.build(ctx.guild, kind, max(first, stats.START.date()), today)
         if view is None:
             await ctx.followup.send(view=self.notice(
-                f"Nothing to show yet. Tracking starts on {stats.START_LABEL}."), ephemeral=True)
+                "Nothing to show yet. Stats fill in as people chat, play and join voice."), ephemeral=True)
             return
         if file:
             await ctx.followup.send(view=view, file=file, ephemeral=True, allowed_mentions=NO_PINGS)
