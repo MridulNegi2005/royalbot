@@ -11,9 +11,11 @@ import discord
 from discord.ext import commands, tasks
 
 import stats
-from ui import Pager, card, compact, icon, owner_only, rank_badge
+from ui import Pager, card, compact, icon, owner_only, rank_badge, stat_row
 
 PAGE_SIZE = 10
+# Each aligned row is 3 components and a card may hold 40, so the /game stats list shows 8.
+CARD_PAGE_SIZE = 8
 MAX_RESUME_GAP = 5 * 60
 SESSION_GAP = 5 * 60
 MIN_SESSION = 60
@@ -78,7 +80,7 @@ def table():
 def header(member, subtitle):
     name = discord.utils.escape_markdown(member.display_name)
     return discord.ui.Section(
-        discord.ui.TextDisplay(f"## {icon('i_activity')} Game stats\n-# {name} · {subtitle}"),
+        discord.ui.TextDisplay(f"# {name}\n-# {icon('i_activity')} Game stats · {subtitle}"),
         accessory=discord.ui.Thumbnail(member.display_avatar.url))
 
 
@@ -142,32 +144,33 @@ class GameStatsView(discord.ui.DesignerView):
         now_playing = self.cog.now_playing(self.member.id)
         if now_playing:
             container.add_separator(divider=True)
-            container.add_text("**Playing now**\n" + "\n".join(
-                f"{icon('i_sparkles')} {discord.utils.escape_markdown(title)} · for {stats.duration(seconds)}"
-                for title, seconds in now_playing))
+            container.add_text("**Playing now**")
+            for title, seconds in now_playing[:3]:
+                container.add_item(stat_row(f"{icon('i_sparkles')} {discord.utils.escape_markdown(title)}",
+                                            f"for {stats.duration(seconds)}"))
         container.add_separator(divider=True)
         if games:
-            container.add_text("**Top games**\n" + "\n".join(
-                f"{rank_badge(rank)} **{discord.utils.escape_markdown(title)}** · {stats.duration(seconds)}"
-                for rank, (title, seconds) in enumerate(games[:3], 1)))
+            container.add_text("**Top games**")
+            for rank, (title, seconds) in enumerate(games[:3], 1):
+                container.add_item(stat_row(f"{rank_badge(rank)} **{discord.utils.escape_markdown(title)}**",
+                                            stats.duration(seconds)))
         else:
             container.add_text("No game time tracked yet.")
         container.add_text(self._season_note())
 
     async def _games(self, container):
         games = await self.cog.totals(self.member.id)
-        pages = max(1, -(-len(games) // PAGE_SIZE))
+        pages = max(1, -(-len(games) // CARD_PAGE_SIZE))
         index = max(0, min(self.index, pages - 1))
         if not games:
             container.add_text("No game time tracked yet.")
         else:
-            start = index * PAGE_SIZE
-            container.add_text("\n".join(
-                f"{rank_badge(rank)} **{discord.utils.escape_markdown(title)}** · {stats.duration(seconds)}"
-                for rank, (title, seconds) in enumerate(games[start:start + PAGE_SIZE], start + 1)))
+            start = index * CARD_PAGE_SIZE
+            for rank, (title, seconds) in enumerate(games[start:start + CARD_PAGE_SIZE], start + 1):
+                container.add_item(stat_row(f"{rank_badge(rank)} **{discord.utils.escape_markdown(title)}**",
+                                            stats.duration(seconds)))
         container.add_separator(divider=True)
-        container.add_text(f"-# Page {index + 1} of {pages} · {len(games)} games")
-        container.add_text(self._season_note())
+        container.add_text(f"-# Page {index + 1} of {pages} · {len(games)} games\n{self._season_note()}")
         if pages > 1:
             container.add_item(Pager(index, pages, self.owner_id,
                                      lambda interaction, page: self.show(interaction, "games", page),
@@ -221,12 +224,11 @@ class TopBoard(discord.ui.DesignerView):
         container.add_text(f"## {icon('i_trophy')} {title}\n-# Every server the bot is in")
         container.add_separator(divider=True)
         start = page * PAGE_SIZE
-        lines = []
         for rank, (uid, seconds) in enumerate(rows[start:start + PAGE_SIZE], start + 1):
             you = " · you" if uid == owner_id else ""
-            lines.append(f"{rank_badge(rank)} **{resolve(uid)}**{you} · {stats.duration(seconds)}")
-        container.add_text("\n".join(lines) or "Nobody has played this yet.")
-        container.add_separator(divider=True)
+            container.add_item(stat_row(f"{rank_badge(rank)} **{resolve(uid)}**{you}", stats.duration(seconds)))
+        if not rows:
+            container.add_text("Nobody has played this yet.")
         own = next((i + 1 for i, (uid, _) in enumerate(rows) if uid == owner_id), 0)
         container.add_text(f"-# Page {page + 1} of {pages}" + (f" · your rank #{own}" if own else ""))
         if pages > 1:

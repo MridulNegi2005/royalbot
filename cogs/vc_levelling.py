@@ -14,7 +14,7 @@ from PIL import Image, ImageFont, ImageDraw
 from easy_pil import Editor, Canvas, load_image_async
 
 import stats
-from ui import Pager, icon as ui_icon, owner_only, rank_badge
+from ui import Pager, icon as ui_icon, owner_only, rank_badge, stat_row
 
 
 # ─── DATABASE CONFIG ─────────────────────────────────────────
@@ -172,7 +172,7 @@ class VcStatsView(discord.ui.DesignerView):
         container = discord.ui.Container()
         container.add_item(discord.ui.Section(
             discord.ui.TextDisplay(
-                f"## {discord.utils.escape_markdown(user.display_name)}\n"
+                f"# {discord.utils.escape_markdown(user.display_name)}\n"
                 f"-# Voice level {level} · #{rank} across every server"),
             accessory=discord.ui.Thumbnail(user.display_avatar.url)))
         container.add_separator(divider=True)
@@ -248,9 +248,9 @@ class VcStatsView(discord.ui.DesignerView):
             container.add_text("No time in voice with other people yet.")
             return
         container.add_text("**Who you spend the most voice time with**")
-        container.add_text("\n".join(
-            f"{rank_badge(rank)} **{self.cog._name(uid, self.user.guild)}** · {stats.duration(seconds)}"
-            for rank, (uid, seconds) in enumerate(rows, 1)))
+        for rank, (uid, seconds) in enumerate(rows[:8], 1):
+            container.add_item(stat_row(f"{rank_badge(rank)} **{self.cog._name(uid, self.user.guild)}**",
+                                        stats.duration(seconds)))
         container.add_text("-# Time in the same call, both not deafened")
 
 
@@ -262,15 +262,12 @@ class VcBoard:
         self.owner_rank = next((i + 1 for i, (uid, _) in enumerate(rows) if uid == owner_id), 0)
         self.pages = max(1, math.ceil(len(rows) / PAGE_SIZE))
 
-    def lines(self, page):
+    def rows_for(self, page):
         start = page * PAGE_SIZE
-        out = []
         for rank, (uid, xp) in enumerate(self.rows[start:start + PAGE_SIZE], start=start + 1):
-            badge = rank_badge(rank)
             you = " · you" if uid == self.owner_id else ""
-            out.append(f"{badge} **{self.resolve(uid)}**{you}\n"
-                       f"-# Level {vc_level_from_xp(xp)} · {compact(xp)} XP")
-        return out
+            yield stat_row(f"{rank_badge(rank)} **{self.resolve(uid)}**{you}\n"
+                           f"-# Level {vc_level_from_xp(xp)}", f"{compact(xp)} XP")
 
 
 class VcBoardView(discord.ui.DesignerView):
@@ -280,8 +277,8 @@ class VcBoardView(discord.ui.DesignerView):
         container = discord.ui.Container()
         container.add_text(f"## {ui_icon('i_voice')} Voice Leaderboard\n-# Time in voice counts from every server the bot is in")
         container.add_separator(divider=True)
-        container.add_text("\n".join(board.lines(page)))
-        container.add_separator(divider=True)
+        for row in board.rows_for(page):
+            container.add_item(row)
         footer = f"-# Page {page + 1} of {board.pages}"
         if board.owner_rank:
             footer += f" · your rank #{board.owner_rank}"
