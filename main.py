@@ -121,7 +121,10 @@ class CosmicBot(commands.Bot):
         if not self.is_closed():
             for name in ("GameStats", "Recap"):
                 if cog := self.get_cog(name):
-                    await cog.flush(final=True)
+                    try:
+                        await asyncio.wait_for(cog.flush(final=True), 15)
+                    except Exception:
+                        pass
         await super().close()
 
 

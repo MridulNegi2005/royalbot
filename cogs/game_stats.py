@@ -542,7 +542,7 @@ class GameStats(commands.Cog):
                 await ctx.followup.send(view=GameNotice(f"Nobody has played **{discord.utils.escape_markdown(game)}** yet."),
                                         ephemeral=True)
                 return
-            heading = f"Top {title[0]} players"
+            heading = f"Top {discord.utils.escape_markdown(title[0])} players"
             rows = await stats.fetchall(
                 f"SELECT member_id, seconds FROM {name} WHERE game_key = %s ORDER BY seconds DESC LIMIT 100", (key,))
         else:

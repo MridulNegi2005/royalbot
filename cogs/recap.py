@@ -97,6 +97,9 @@ class Recap(commands.Cog):
             return
         if message.type not in (discord.MessageType.default, discord.MessageType.reply):
             return
+        # Recaps are public, so private channels are left out.
+        if not message.channel.permissions_for(message.guild.default_role).read_messages:
+            return
         guild, author, channel = message.guild.id, message.author.id, message.channel.id
         at = message.created_at.astimezone(stats.IST)
         day, month = at.date(), stats.month_of(at.date())
@@ -201,7 +204,18 @@ class Recap(commands.Cog):
     @flusher.before_loop
     async def before_flusher(self):
         await self.bot.wait_until_ready()
-        self.channels = dict(await stats.fetchall("SELECT guild_id, channel_id FROM recap_config"))
+        while True:
+            try:
+                self.channels = dict(await stats.fetchall("SELECT guild_id, channel_id FROM recap_config"))
+                return
+            except Exception:
+                logger.exception("Could not load recap channels; retrying")
+                await asyncio.sleep(60)
+
+    @flusher.error
+    async def flusher_error(self, error):
+        logger.error("Chat flush loop crashed: %r", error)
+        self.flusher.restart()
 
     # ─── QUERIES ────────────────────────────────────────────
 
@@ -443,9 +457,9 @@ class Recap(commands.Cog):
             if channel is None:
                 continue
             for kind, first, last in self.due(today):
-                if not await self.claim(guild_id, kind, first):
-                    continue
                 try:
+                    if not await self.claim(guild_id, kind, first):
+                        continue
                     if kind == "records":
                         await self.check_records(guild, channel, first)
                         continue
@@ -455,6 +469,17 @@ class Recap(commands.Cog):
                         await channel.send(view=view, allowed_mentions=NO_PINGS, **extra)
                 except Exception:
                     logger.exception("Recap %s for %s failed", kind, guild_id)
+                    # Free the slot so the next tick tries again.
+                    try:
+                        await stats.execute("DELETE FROM recap_log WHERE guild_id = %s AND kind = %s AND period = %s",
+                                            (guild_id, kind, first))
+                    except Exception:
+                        pass
+
+    @ticker.error
+    async def ticker_error(self, error):
+        logger.error("Recap loop crashed: %r", error)
+        self.ticker.restart()
 
     @ticker.before_loop
     async def before_ticker(self):

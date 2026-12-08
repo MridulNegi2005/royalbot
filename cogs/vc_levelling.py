@@ -118,6 +118,8 @@ VC_PAGES = {
 }
 NO_PINGS = discord.AllowedMentions.none()
 UTC = datetime.timezone.utc
+# Buddy time grows with the square of the people in a call, so big rooms are skipped.
+PAIR_CAP = 25
 
 
 def add_overview(container, data, emojis):
@@ -163,6 +165,7 @@ class VcStatsView(discord.ui.DesignerView):
 
     @classmethod
     async def build(cls, cog, owner_id, user, data, rank, page="overview"):
+        page = page if page in VC_PAGES else "overview"
         self = cls(owner_id)
         self.cog, self.user, self.data, self.rank, self.page = cog, user, data, rank, page
         level = vc_level_from_xp(data["vc_xp"])
@@ -240,7 +243,7 @@ class VcStatsView(discord.ui.DesignerView):
         if not stats.live():
             not_started(container, "VC buddies")
             return
-        rows = await self.cog._vc_buddies(self.user.id)
+        rows = await self.cog._vc_buddies(self.user.id, self.user.guild.id)
         if not rows:
             container.add_text("No time in voice with other people yet.")
             return
@@ -441,11 +444,11 @@ class VCLevelling(commands.Cog):
             'SELECT day, SUM(seconds), SUM(mic) FROM vc_daily WHERE user_id = %s AND day >= %s GROUP BY day',
             (user_id, first_day))}
 
-    async def _vc_buddies(self, user_id):
+    async def _vc_buddies(self, user_id, guild_id):
         return await stats.fetchall("""
             SELECT CASE WHEN user_a = %(u)s THEN user_b ELSE user_a END other, SUM(seconds) s
-            FROM vc_pairs WHERE user_a = %(u)s OR user_b = %(u)s
-            GROUP BY other ORDER BY s DESC LIMIT 10""", {"u": user_id})
+            FROM vc_pairs WHERE guild_id = %(g)s AND (user_a = %(u)s OR user_b = %(u)s)
+            GROUP BY other ORDER BY s DESC LIMIT 10""", {"u": user_id, "g": guild_id})
 
     async def _rank_of(self, xp):
         row = await self._db_fetchone('SELECT COUNT(*) + 1 FROM vc_levelling WHERE vc_xp > %s', (xp,))
@@ -652,7 +655,8 @@ class VCLevelling(commands.Cog):
                     await self._record_session(user_id, session, session["last_tick"])
                 continue
             await self._settle(user_id, session, now, member, voice)
-            if not (voice.self_deaf or voice.deaf):
+            if not (voice.self_deaf or voice.deaf or isinstance(voice.channel, discord.StageChannel)
+                    or voice.channel == guild.afk_channel or len(voice.channel.members) > PAIR_CAP):
                 channels[guild.id, voice.channel.id].append(user_id)
         await self._add_pairs(channels, now)
 
