@@ -116,7 +116,16 @@ intents.members = True
 intents.message_content=True
 intents.presences = True
 prefix = '*'
-bot = commands.Bot(command_prefix=prefix,intents=intents,activity=discord.Activity(type=discord.ActivityType.listening, name=f"COSMIC'S UNIVERSE | /help"),status=discord.Status.dnd)
+class CosmicBot(commands.Bot):
+    async def close(self):
+        if not self.is_closed():
+            for name in ("GameStats", "Recap"):
+                if cog := self.get_cog(name):
+                    await cog.flush(final=True)
+        await super().close()
+
+
+bot = CosmicBot(command_prefix=prefix,intents=intents,activity=discord.Activity(type=discord.ActivityType.listening, name=f"COSMIC'S UNIVERSE | /help"),status=discord.Status.dnd)
 bot.remove_command("help")
 @bot.check
 def check_commands(ctx):
@@ -299,6 +308,8 @@ try_load_extension("cogs.starboard")
 try_load_extension("cogs.import")
 try_load_extension("cogs.giveaway")
 try_load_extension("cogs.vc_levelling")
+try_load_extension("cogs.game_stats")
+try_load_extension("cogs.recap")
 print('All cogs loaded!')
 @bot.slash_command(description="Check out the response time!")
 async def ping(ctx):
