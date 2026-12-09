@@ -61,6 +61,7 @@ class Telemetry(commands.Cog):
         self.edits = []
         self.deletes = []
         self.status = {}
+        self.presence = defaultdict(float)
         self.open_activity = {}
         self.open_spotify = {}
         self.open_music = {}
@@ -224,10 +225,7 @@ class Telemetry(commands.Cog):
             return
         # The event arrives once per shared server, so only the first copy of a change counts.
         user, at = after.id, now()
-        status = (str(after.status), platforms(after))
-        if self.status.get(user) != status:
-            self.status[user] = status
-            self.add("log_presence", (user, *status, at))
+        self.set_status(user, str(after.status), platforms(after), at)
 
         seen = set()
         for activity in after.activities:
@@ -250,6 +248,28 @@ class Telemetry(commands.Cog):
             self.close_spotify(user, at)
         for key in [k for k in self.open_activity if k[0] == user and k not in seen]:
             self.close_activity(key, at)
+
+    def set_status(self, user, status, devices, at):
+        """Status is kept as time per day per state, not one row per change: someone who
+        idles and comes back 50 times a day is still a handful of rows."""
+        current = self.status.get(user)
+        if current and current[:2] == (status, devices):
+            return
+        self.credit_status(user, at)
+        if status == "offline":
+            self.status.pop(user, None)
+        else:
+            self.status[user] = (status, devices, at)
+
+    def credit_status(self, user, at):
+        current = self.status.get(user)
+        if current is None:
+            return
+        status, devices, since = current
+        seconds = (at - since).total_seconds()
+        if seconds > 0:
+            self.presence[user, stats.day_of(at), status, devices] += seconds
+        self.status[user] = (status, devices, at)
 
     def close_activity(self, key, at):
         started, details, state = self.open_activity.pop(key)
@@ -397,6 +417,17 @@ class Telemetry(commands.Cog):
                     logger.exception("Could not write %s", table)
                     self.queues[table] = (rows + self.queues[table])[:MAX_QUEUE]
             batches = []
+            at = now()
+            for user in list(self.status):
+                self.credit_status(user, at)
+            if self.presence:
+                rows = [(*key, value) for key, value in self.presence.items()]
+                self.presence.clear()
+                batches.append(("""INSERT INTO presence_daily (user_id, day, status, platforms, seconds)
+                    SELECT * FROM unnest(%s::bigint[], %s::date[], %s::text[], %s::text[], %s::float8[])
+                    ON CONFLICT (user_id, day, status, platforms) DO UPDATE SET
+                    seconds = presence_daily.seconds + EXCLUDED.seconds""",
+                                [list(column) for column in zip(*rows)]))
             if self.typing:
                 rows = [(*key, value) for key, value in self.typing.items()]
                 self.typing.clear()
@@ -427,6 +458,17 @@ class Telemetry(commands.Cog):
     @writer.before_loop
     async def before_writer(self):
         await self.bot.wait_until_ready()
+        self.seed_status()
+
+    def seed_status(self):
+        # People already online at startup send no status event until they change.
+        at = now()
+        for guild in self.bot.guilds:
+            if not self.tracked(guild.id):
+                continue
+            for member in guild.members:
+                if not member.bot and member.id not in self.status and member.status != discord.Status.offline:
+                    self.status[member.id] = (str(member.status), platforms(member), at)
 
     @writer.error
     async def writer_error(self, error):

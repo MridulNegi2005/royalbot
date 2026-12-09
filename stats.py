@@ -110,6 +110,9 @@ SCHEMA = [
     """CREATE TABLE IF NOT EXISTS log_presence (
         user_id BIGINT NOT NULL, status TEXT NOT NULL, platforms TEXT NOT NULL, at TIMESTAMPTZ NOT NULL)""",
     "CREATE INDEX IF NOT EXISTS log_presence_user_at ON log_presence (user_id, at)",
+    """CREATE TABLE IF NOT EXISTS presence_daily (
+        user_id BIGINT NOT NULL, day DATE NOT NULL, status TEXT NOT NULL, platforms TEXT NOT NULL,
+        seconds DOUBLE PRECISION NOT NULL DEFAULT 0, PRIMARY KEY (user_id, day, status, platforms))""",
     """CREATE TABLE IF NOT EXISTS log_activity (
         user_id BIGINT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, details TEXT, state TEXT,
         started TIMESTAMPTZ NOT NULL, ended TIMESTAMPTZ NOT NULL, seconds INTEGER NOT NULL)""",
