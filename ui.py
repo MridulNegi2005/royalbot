@@ -117,13 +117,8 @@ def owner_only(owner_id, hint):
     return wrap
 
 
-async def _noop(interaction):
-    await interaction.response.defer()
-
-
 def stat_row(text, value):
     """A list row with its value in a grey pill on the right, so every value lines up in
-    one column. The pill is a button that does nothing when pressed."""
-    pill = discord.ui.Button(label=str(value)[:80], style=discord.ButtonStyle.secondary)
-    pill.callback = _noop
+    one column. The pill is a disabled button, so it cannot be pressed."""
+    pill = discord.ui.Button(label=str(value)[:80], style=discord.ButtonStyle.secondary, disabled=True)
     return discord.ui.Section(discord.ui.TextDisplay(text), accessory=pill)
