@@ -87,6 +87,48 @@ SCHEMA = [
         guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL, month DATE NOT NULL,
         given INTEGER NOT NULL DEFAULT 0, received INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (guild_id, user_id, month))""",
+    # Raw event logs for Wrapped: one row per event, metadata only, never message text.
+    """CREATE TABLE IF NOT EXISTS log_messages (
+        message_id BIGINT PRIMARY KEY, guild_id BIGINT NOT NULL, channel_id BIGINT NOT NULL,
+        parent_id BIGINT, author_id BIGINT NOT NULL, at TIMESTAMPTZ NOT NULL, chars INTEGER NOT NULL,
+        words INTEGER NOT NULL, images SMALLINT NOT NULL, videos SMALLINT NOT NULL, gifs SMALLINT NOT NULL,
+        files SMALLINT NOT NULL, stickers SMALLINT NOT NULL, voice_note BOOLEAN NOT NULL,
+        link_domains TEXT[] NOT NULL, emojis TEXT[] NOT NULL, mentions BIGINT[] NOT NULL,
+        reply_to BIGINT, has_poll BOOLEAN NOT NULL, embeds SMALLINT NOT NULL,
+        edits INTEGER NOT NULL DEFAULT 0, deleted_at TIMESTAMPTZ)""",
+    "CREATE INDEX IF NOT EXISTS log_messages_guild_at ON log_messages (guild_id, at)",
+    "CREATE INDEX IF NOT EXISTS log_messages_author_at ON log_messages (author_id, at)",
+    """CREATE TABLE IF NOT EXISTS log_reactions (
+        guild_id BIGINT NOT NULL, channel_id BIGINT NOT NULL, message_id BIGINT NOT NULL,
+        user_id BIGINT NOT NULL, author_id BIGINT, emoji TEXT NOT NULL, at TIMESTAMPTZ NOT NULL,
+        removed BOOLEAN NOT NULL)""",
+    "CREATE INDEX IF NOT EXISTS log_reactions_guild_at ON log_reactions (guild_id, at)",
+    """CREATE TABLE IF NOT EXISTS log_voice (
+        guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL, channel_id BIGINT,
+        kind TEXT NOT NULL, at TIMESTAMPTZ NOT NULL)""",
+    "CREATE INDEX IF NOT EXISTS log_voice_guild_at ON log_voice (guild_id, at)",
+    """CREATE TABLE IF NOT EXISTS log_presence (
+        user_id BIGINT NOT NULL, status TEXT NOT NULL, platforms TEXT NOT NULL, at TIMESTAMPTZ NOT NULL)""",
+    "CREATE INDEX IF NOT EXISTS log_presence_user_at ON log_presence (user_id, at)",
+    """CREATE TABLE IF NOT EXISTS log_activity (
+        user_id BIGINT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, details TEXT, state TEXT,
+        started TIMESTAMPTZ NOT NULL, ended TIMESTAMPTZ NOT NULL, seconds INTEGER NOT NULL)""",
+    "CREATE INDEX IF NOT EXISTS log_activity_user ON log_activity (user_id, started)",
+    """CREATE TABLE IF NOT EXISTS log_spotify (
+        user_id BIGINT NOT NULL, track_id TEXT NOT NULL, title TEXT NOT NULL, artists TEXT[] NOT NULL,
+        album TEXT, track_seconds INTEGER, started TIMESTAMPTZ NOT NULL, listened INTEGER NOT NULL)""",
+    "CREATE INDEX IF NOT EXISTS log_spotify_user ON log_spotify (user_id, started)",
+    """CREATE TABLE IF NOT EXISTS log_music (
+        guild_id BIGINT NOT NULL, requester_id BIGINT, title TEXT NOT NULL, author TEXT, source TEXT,
+        track_seconds INTEGER, listeners BIGINT[] NOT NULL, started TIMESTAMPTZ NOT NULL,
+        ended TIMESTAMPTZ, end_reason TEXT)""",
+    """CREATE TABLE IF NOT EXISTS log_typing (
+        guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL, day DATE NOT NULL, hour SMALLINT NOT NULL,
+        count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (guild_id, user_id, day, hour))""",
+    """CREATE TABLE IF NOT EXISTS log_events (
+        guild_id BIGINT, user_id BIGINT, kind TEXT NOT NULL, at TIMESTAMPTZ NOT NULL,
+        channel_id BIGINT, target_id BIGINT, detail TEXT, value DOUBLE PRECISION)""",
+    "CREATE INDEX IF NOT EXISTS log_events_kind_at ON log_events (kind, at)",
     """CREATE TABLE IF NOT EXISTS recap_config (
         guild_id BIGINT PRIMARY KEY, channel_id BIGINT NOT NULL)""",
     """CREATE TABLE IF NOT EXISTS recap_log (
@@ -135,6 +177,19 @@ async def fetchall(sql, params=None):
         async with conn.cursor() as cur:
             await cur.execute(sql, params)
             return await cur.fetchall()
+
+
+async def insert_many(prefix, rows, suffix="", chunk=500):
+    """INSERT many rows in one round trip per chunk. psycopg2 escapes each row; lists become
+    Postgres arrays, which unnest() cannot do for array columns."""
+    if not rows:
+        return
+    template = "(" + ", ".join(["%s"] * len(rows[0])) + ")"
+    async with (await pool()).acquire() as conn:
+        async with conn.cursor() as cur:
+            for start in range(0, len(rows), chunk):
+                values = b", ".join(cur.mogrify(template, row) for row in rows[start:start + chunk])
+                await cur.execute(prefix.encode() + b" VALUES " + values + b" " + suffix.encode())
 
 
 def now():

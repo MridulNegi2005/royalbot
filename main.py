@@ -119,7 +119,7 @@ prefix = '*'
 class CosmicBot(commands.Bot):
     async def close(self):
         if not self.is_closed():
-            for name in ("GameStats", "Recap"):
+            for name in ("GameStats", "Recap", "Telemetry"):
                 if cog := self.get_cog(name):
                     try:
                         await asyncio.wait_for(cog.flush(final=True), 15)
@@ -313,6 +313,7 @@ try_load_extension("cogs.giveaway")
 try_load_extension("cogs.vc_levelling")
 try_load_extension("cogs.game_stats")
 try_load_extension("cogs.recap")
+try_load_extension("cogs.telemetry")
 print('All cogs loaded!')
 @bot.slash_command(description="Check out the response time!")
 async def ping(ctx):
