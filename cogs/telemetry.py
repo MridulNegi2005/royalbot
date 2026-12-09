@@ -73,13 +73,13 @@ class Telemetry(commands.Cog):
 
     def tracked(self, guild_id):
         recap = self.bot.get_cog("Recap")
-        return bool(recap and guild_id in recap.channels and stats.live())
+        return bool(recap and recap.is_tracked(guild_id))
 
     def tracked_member(self, user_id):
         recap = self.bot.get_cog("Recap")
         if not recap or not stats.live():
             return False
-        return any((g := self.bot.get_guild(gid)) and g.get_member(user_id) for gid in recap.channels)
+        return any(recap.is_tracked(g.id) and g.get_member(user_id) for g in self.bot.guilds)
 
     def add(self, table, row):
         queue = self.queues[table]

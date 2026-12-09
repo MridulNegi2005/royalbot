@@ -112,6 +112,9 @@ class Recap(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.channels = {}
+        # Stats are collected in every server except these. A recap channel only decides
+        # where cards post.
+        self.untracked = set()
         self.chat = defaultdict(Counter)
         self.emojis = defaultdict(int)
         self.channel_counts = defaultdict(int)
@@ -131,7 +134,10 @@ class Recap(commands.Cog):
         self.bot.loop.create_task(self.flush(final=True))
 
     def tracking(self, guild):
-        return guild is not None and guild.id in self.channels and stats.live()
+        return guild is not None and self.is_tracked(guild.id)
+
+    def is_tracked(self, guild_id):
+        return guild_id not in self.untracked and stats.live()
 
     # ─── CHAT COUNTS ────────────────────────────────────────
 
@@ -263,6 +269,7 @@ class Recap(commands.Cog):
         while True:
             try:
                 self.channels = dict(await stats.fetchall("SELECT guild_id, channel_id FROM recap_config"))
+                self.untracked = {row[0] for row in await stats.fetchall("SELECT guild_id FROM untracked_guilds")}
                 return
             except Exception:
                 logger.exception("Could not load recap channels; retrying")
@@ -611,8 +618,26 @@ class Recap(commands.Cog):
             f"- **Monthly**: on the 1st · voice, games and chat\n"
             f"- **Yearly**: on 1 January · the full year, first one for 2027\n"
             f"- **New records**: each morning, when someone beats a server best\n"
-            f"-# Tracking started on {stats.START_LABEL}. Chat is counted only in this server, "
-            "and only counts are kept, never message text."), ephemeral=True)
+            f"-# Stats are collected from {stats.START_LABEL} in every channel. "
+            "Only counts and times are kept, never message text."), ephemeral=True)
+
+    @recap.command(description="Collect stats in this server, with or without a recap channel")
+    async def track(self, ctx, state: discord.Option(str, "Turn stat collection on or off", choices=["on", "off"])):
+        if not ctx.author.guild_permissions.administrator:
+            await ctx.respond(view=self.notice("Only admins can change stat collection."), ephemeral=True)
+            return
+        if state == "on":
+            await stats.execute("DELETE FROM untracked_guilds WHERE guild_id = %s", (ctx.guild.id,))
+            self.untracked.discard(ctx.guild.id)
+            text = (f"{icon('i_ok')} Stats are collected in this server.\n"
+                    "-# Counts and event times only, never message text.")
+        else:
+            await stats.execute("INSERT INTO untracked_guilds VALUES (%s) ON CONFLICT DO NOTHING", (ctx.guild.id,))
+            self.untracked.add(ctx.guild.id)
+            text = (f"{icon('i_ok')} Stat collection is off here. The stats collected so far are kept."
+                    + ("\n-# Recaps in this server will be empty until it is back on." if ctx.guild.id in self.channels
+                       else ""))
+        await ctx.respond(view=self.notice(text), ephemeral=True)
 
     @recap.command(description="Stop posting recaps in this server")
     async def off(self, ctx):
