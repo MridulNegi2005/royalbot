@@ -25,10 +25,15 @@ logger = logging.getLogger(__name__)
 
 # Discord sends one game under several application IDs, and clip tools rename it
 # ("VALORANT with Medal"), so games are matched by a cleaned-up name instead.
-MEDAL = re.compile(r"\s+with\s+medal\s*$", re.IGNORECASE)
+# Overlay apps rename the game they run on ("VALORANT with Medal"), consoles add the
+# platform ("Roblox - Xbox") and stores add the edition. All of them are the same game.
+OVERLAY = re.compile(r"\s+with\s+(medal|hone|outplayed|overwolf|insights)\s*$", re.IGNORECASE)
+PLATFORM = re.compile(r"\s+[-–]\s+(xbox|xbox one|xbox series x\|s|playstation|ps4|ps5|nintendo switch|switch|"
+                      r"android|ios|mobile|pc)\s*$", re.IGNORECASE)
+EDITION = re.compile(r"\s+[-–]\s+[^-–]*\bedition\s*$", re.IGNORECASE)
 MARKS = re.compile(r"[™®©]")
 LAUNCHERS = {"tlauncher", "lunarclient", "sklauncher", "featherclient", "badlionclient",
-             "prismlauncher", "minecraftlauncher", "modrinth", "modrinthapp",
+             "prismlauncher", "minecraftlauncher", "modrinth", "modrinthapp", "essentialmod",
              "minecraftjavaedition", "minecraftbedrockedition"}
 FIXED_TITLES = {"minecraft": "Minecraft"}
 PAGES = {
@@ -40,12 +45,14 @@ PAGES = {
 
 
 def clean_title(name):
-    return " ".join(MARKS.sub("", MEDAL.sub("", name)).split())[:128]
+    for pattern in (OVERLAY, PLATFORM, EDITION):
+        name = pattern.sub("", name)
+    return " ".join(MARKS.sub("", name).split())[:128]
 
 
 def game_key(title):
     key = "".join(ch for ch in title.casefold() if ch.isalnum()) or title.casefold()
-    return "minecraft" if key in LAUNCHERS else key
+    return "minecraft" if key in LAUNCHERS or key.startswith("hypixel") else key
 
 
 @dataclass(frozen=True)
@@ -216,27 +223,33 @@ class GameStatsView(discord.ui.DesignerView):
 
 
 class TopBoard(discord.ui.DesignerView):
-    def __init__(self, owner_id, title, rows, resolve, page=0):
+    """A ranked list. rows are (id, seconds); resolve turns an id into the label shown."""
+
+    def __init__(self, owner_id, title, subtitle, rows, resolve, hint, empty="Nobody has played this yet.", page=0):
         super().__init__(timeout=300, disable_on_timeout=True)
         pages = max(1, -(-len(rows) // PAGE_SIZE))
         page = max(0, min(page, pages - 1))
         container = card()
-        container.add_text(f"## {icon('i_trophy')} {title}\n-# Every server the bot is in")
+        container.add_text(f"## {icon('i_trophy')} {title}\n-# {subtitle}")
         container.add_separator(divider=True)
         start = page * PAGE_SIZE
         for rank, (uid, seconds) in enumerate(rows[start:start + PAGE_SIZE], start + 1):
             you = " · you" if uid == owner_id else ""
-            container.add_item(stat_row(f"{rank_badge(rank)} **{resolve(uid)}**{you}", stats.duration(seconds)))
+            label = resolve(uid)
+            name, sub = label if isinstance(label, tuple) else (label, None)
+            text = f"{rank_badge(rank)} **{name}**{you}" + (f"\n-# {sub}" if sub else "")
+            container.add_item(stat_row(text, stats.duration(seconds)))
         if not rows:
-            container.add_text("Nobody has played this yet.")
+            container.add_text(empty)
         own = next((i + 1 for i, (uid, _) in enumerate(rows) if uid == owner_id), 0)
         container.add_text(f"-# Page {page + 1} of {pages}" + (f" · your rank #{own}" if own else ""))
         if pages > 1:
             async def turn(interaction, target):
                 await interaction.response.edit_message(
-                    view=TopBoard(owner_id, title, rows, resolve, target), allowed_mentions=NO_PINGS)
+                    view=TopBoard(owner_id, title, subtitle, rows, resolve, hint, empty, target),
+                    allowed_mentions=NO_PINGS)
                 self.stop()
-            container.add_item(Pager(page, pages, owner_id, turn, "Run /game top to page through it yourself."))
+            container.add_item(Pager(page, pages, owner_id, turn, hint))
         self.add_item(container)
 
 
@@ -531,11 +544,23 @@ class GameStats(commands.Cog):
         """, (f"%{typed}%",))
         return [discord.OptionChoice(name=title[:100], value=key[:100]) for key, title, _ in rows]
 
-    @game.command(description="Global leaderboard of game time, overall or for one game")
-    async def top(self, ctx, game: discord.Option(str, "Start typing a game name", required=False,
-                                                  autocomplete=game_choices) = None):
+    @staticmethod
+    def scope_filter(ctx, scope):
+        """Game time is passive: it counts members who never talk here. So boards show this
+        server's members unless global is asked for."""
+        if scope == "global":
+            return "", (), "Every server the bot is in"
+        members = [m.id for m in ctx.guild.members if not m.bot]
+        return "AND member_id = ANY(%s)", (members,), f"Members of {discord.utils.escape_markdown(ctx.guild.name)}"
+
+    @game.command(description="Leaderboard of game time in this server, overall or for one game")
+    async def top(self, ctx,
+                  game: discord.Option(str, "Start typing a game name", required=False, autocomplete=game_choices) = None,
+                  scope: discord.Option(str, "This server (default) or every server", required=False,
+                                        choices=["server", "global"]) = "server"):
         await ctx.defer()
         name = table()
+        where, args, subtitle = self.scope_filter(ctx, scope)
         if game:
             key = game_key(clean_title(game))
             title = await stats.fetchone(
@@ -546,18 +571,37 @@ class GameStats(commands.Cog):
                 return
             heading = f"Top {discord.utils.escape_markdown(title[0])} players"
             rows = await stats.fetchall(
-                f"SELECT member_id, seconds FROM {name} WHERE game_key = %s ORDER BY seconds DESC LIMIT 100", (key,))
+                f"SELECT member_id, seconds FROM {name} WHERE game_key = %s {where} ORDER BY seconds DESC LIMIT 100",
+                (key, *args))
         else:
             heading = "Top gamers"
             rows = await stats.fetchall(
-                f"SELECT member_id, SUM(seconds) s FROM {name} GROUP BY member_id ORDER BY s DESC LIMIT 100")
+                f"SELECT member_id, SUM(seconds) s FROM {name} WHERE TRUE {where} "
+                "GROUP BY member_id ORDER BY s DESC LIMIT 100", args)
         guild = ctx.guild
 
         def resolve(uid):
             person = (guild.get_member(uid) if guild else None) or self.bot.get_user(uid)
             return discord.utils.escape_markdown(person.display_name) if person else "Unknown user"
 
-        await ctx.followup.send(view=TopBoard(ctx.author.id, heading, rows, resolve), allowed_mentions=NO_PINGS)
+        await ctx.followup.send(view=TopBoard(ctx.author.id, heading, subtitle, rows, resolve,
+                                              "Run /game top to page through it yourself."),
+                                allowed_mentions=NO_PINGS)
+
+    @game.command(description="Most played games in this server")
+    async def popular(self, ctx, scope: discord.Option(str, "This server (default) or every server", required=False,
+                                                       choices=["server", "global"]) = "server"):
+        await ctx.defer()
+        where, args, subtitle = self.scope_filter(ctx, scope)
+        rows = await stats.fetchall(f"""
+            SELECT game_key, mode() WITHIN GROUP (ORDER BY title), SUM(seconds) s, COUNT(DISTINCT member_id)
+            FROM {table()} WHERE TRUE {where} GROUP BY game_key ORDER BY s DESC LIMIT 100""", args)
+        labels = {key: (discord.utils.escape_markdown(title), f"{players} {'player' if players == 1 else 'players'}")
+                  for key, title, _, players in rows}
+        await ctx.followup.send(view=TopBoard(
+            ctx.author.id, "Most played games", subtitle, [(key, seconds) for key, _, seconds, _ in rows],
+            labels.get, "Run /game popular to page through it yourself.", "No game time tracked yet."),
+            allowed_mentions=NO_PINGS)
 
 
 class GameNotice(discord.ui.DesignerView):
