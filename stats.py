@@ -5,11 +5,15 @@ written from START. Game totals reset at SEASON, and the yearly recap covers who
 seasons only, so the first one is 2027.
 """
 import asyncio
+from contextlib import asynccontextmanager
 import datetime
 import io
 import os
 
 import aiopg
+from psycopg2.extras import register_uuid
+
+register_uuid()
 from PIL import Image, ImageDraw, ImageFont
 
 IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
@@ -142,6 +146,20 @@ SCHEMA = [
         guild_id BIGINT NOT NULL, record TEXT NOT NULL, user_id BIGINT,
         value DOUBLE PRECISION NOT NULL, day DATE, detail TEXT,
         PRIMARY KEY (guild_id, record))""",
+    """CREATE TABLE IF NOT EXISTS telemetry_batches (
+        batch_id UUID PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())""",
+    "ALTER TABLE log_reactions ADD COLUMN IF NOT EXISTS event_id UUID",
+    "CREATE UNIQUE INDEX IF NOT EXISTS log_reactions_event_id ON log_reactions (event_id)",
+    "ALTER TABLE log_voice ADD COLUMN IF NOT EXISTS event_id UUID",
+    "CREATE UNIQUE INDEX IF NOT EXISTS log_voice_event_id ON log_voice (event_id)",
+    "ALTER TABLE log_activity ADD COLUMN IF NOT EXISTS event_id UUID",
+    "CREATE UNIQUE INDEX IF NOT EXISTS log_activity_event_id ON log_activity (event_id)",
+    "ALTER TABLE log_spotify ADD COLUMN IF NOT EXISTS event_id UUID",
+    "CREATE UNIQUE INDEX IF NOT EXISTS log_spotify_event_id ON log_spotify (event_id)",
+    "ALTER TABLE log_events ADD COLUMN IF NOT EXISTS event_id UUID",
+    "CREATE UNIQUE INDEX IF NOT EXISTS log_events_event_id ON log_events (event_id)",
+    "ALTER TABLE log_music ADD COLUMN IF NOT EXISTS event_id UUID",
+    "CREATE UNIQUE INDEX IF NOT EXISTS log_music_event_id ON log_music (event_id)",
 ]
 
 _pool = None
@@ -161,6 +179,19 @@ async def pool():
                         await cur.execute(sql)
             _schema_ready = True
     return _pool
+
+
+@asynccontextmanager
+async def transaction():
+    async with (await pool()).acquire() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute("BEGIN")
+            try:
+                yield cur
+                await cur.execute("COMMIT")
+            except BaseException:
+                await cur.execute("ROLLBACK")
+                raise
 
 
 async def execute(sql, params=None):
