@@ -22,3 +22,5 @@ lavalink/logs/
 CLAUDE.md
 AGENTS.md
 GEMINI.md
+telemetry_state.json
+telemetry_state.tmp

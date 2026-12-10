@@ -1,10 +1,11 @@
-"""Raw event log for Wrapped. Only servers with a recap channel are logged, and only from
-stats.START. Message text is never stored: a message becomes counts, emoji, link domains
-and mention ids. Events are queued in memory and written in batches."""
+"""Raw event log for Wrapped. Message text is never stored; events are batched."""
 import asyncio
 from collections import defaultdict
+from itertools import islice
 import datetime
+import json
 import logging
+import os
 import re
 from urllib.parse import urlsplit
 
@@ -17,7 +18,10 @@ logger = logging.getLogger(__name__)
 EMOJI = re.compile(r"<a?:\w+:\d+>|[\U0001F300-\U0001F3FA\U0001F400-\U0001FAFF☀-➿]")
 LINK = re.compile(r"https?://\S+")
 GIF_SITES = ("tenor.com", "giphy.com")
-MAX_QUEUE = 50_000
+MAX_QUEUE = 200_000
+FLUSH_AT = 1_000
+RESUME_GAP = 10 * 60
+STATE_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "telemetry_state.json")
 UTC = datetime.timezone.utc
 
 INSERTS = {
@@ -26,7 +30,6 @@ INSERTS = {
                      "ON CONFLICT (message_id) DO NOTHING"),
     "log_reactions": ("guild_id, channel_id, message_id, user_id, author_id, emoji, at, removed", ""),
     "log_voice": ("guild_id, user_id, channel_id, kind, at", ""),
-    "log_presence": ("user_id, status, platforms, at", ""),
     "log_activity": ("user_id, kind, name, details, state, started, ended, seconds", ""),
     "log_spotify": ("user_id, track_id, title, artists, album, track_seconds, started, listened", ""),
     "log_music": ("guild_id, requester_id, title, author, source, track_seconds, listeners, started, ended, end_reason",
@@ -37,6 +40,30 @@ INSERTS = {
 
 def now():
     return datetime.datetime.now(UTC)
+
+
+def encode(value):
+    if isinstance(value, datetime.datetime):
+        return {"t": value.isoformat()}
+    if isinstance(value, datetime.date):
+        return {"d": value.isoformat()}
+    if isinstance(value, (list, tuple)):
+        return [encode(item) for item in value]
+    if isinstance(value, dict):
+        return {key: encode(item) for key, item in value.items()}
+    return value
+
+
+def decode(value):
+    if isinstance(value, list):
+        return [decode(item) for item in value]
+    if isinstance(value, dict):
+        if set(value) == {"t"}:
+            return datetime.datetime.fromisoformat(value["t"])
+        if set(value) == {"d"}:
+            return datetime.date.fromisoformat(value["d"])
+        return {key: decode(item) for key, item in value.items()}
+    return value
 
 
 def domain(link):
@@ -65,6 +92,7 @@ class Telemetry(commands.Cog):
         self.open_activity = {}
         self.open_spotify = {}
         self.open_music = {}
+        self.flush_task = None
         self.lock = asyncio.Lock()
         self.writer.start()
 
@@ -74,18 +102,20 @@ class Telemetry(commands.Cog):
 
     def tracked(self, guild_id):
         recap = self.bot.get_cog("Recap")
-        return bool(recap and recap.is_tracked(guild_id))
+        return bool(recap and recap.is_tracked(guild_id) and self.bot.get_guild(guild_id) is not None)
 
     def tracked_member(self, user_id):
-        recap = self.bot.get_cog("Recap")
-        if not recap or not stats.live():
-            return False
-        return any(recap.is_tracked(g.id) and g.get_member(user_id) for g in self.bot.guilds)
+        return any(self.tracked(g.id) and g.get_member(user_id) is not None for g in self.bot.guilds)
+
+    def trigger_flush(self, size):
+        if size >= FLUSH_AT and not self.lock.locked() and (self.flush_task is None or self.flush_task.done()):
+            self.flush_task = self.bot.loop.create_task(self.flush())
 
     def add(self, table, row):
         queue = self.queues[table]
         if len(queue) < MAX_QUEUE:
             queue.append(row)
+        self.trigger_flush(len(queue))
 
     def event(self, kind, guild_id=None, user_id=None, channel_id=None, target_id=None, detail=None, value=None,
               at=None):
@@ -96,7 +126,9 @@ class Telemetry(commands.Cog):
 
     @commands.Cog.listener()
     async def on_message(self, message):
-        if message.guild is None or message.author.bot or not self.tracked(message.guild.id):
+        if (message.guild is None or message.author.bot or message.webhook_id
+                or message.type not in (discord.MessageType.default, discord.MessageType.reply)
+                or not self.tracked(message.guild.id)):
             return
         counts = defaultdict(int)
         voice = getattr(message.flags, "is_voice_message", False)
@@ -132,29 +164,40 @@ class Telemetry(commands.Cog):
     @commands.Cog.listener()
     async def on_raw_message_edit(self, payload):
         if payload.guild_id and self.tracked(payload.guild_id) and "content" in (payload.data or {}):
-            self.edits.append(payload.message_id)
+            if payload.cached_message is not None and payload.cached_message.content == payload.data.get("content"):
+                return
+            if len(self.edits) < MAX_QUEUE:
+                self.edits.append(payload.message_id)
+            self.trigger_flush(len(self.edits))
 
     @commands.Cog.listener()
     async def on_raw_message_delete(self, payload):
         if payload.guild_id and self.tracked(payload.guild_id):
-            self.deletes.append((payload.message_id, now()))
+            if len(self.deletes) < MAX_QUEUE:
+                self.deletes.append((payload.message_id, now()))
+            self.trigger_flush(len(self.deletes))
 
     @commands.Cog.listener()
     async def on_raw_bulk_message_delete(self, payload):
         if payload.guild_id and self.tracked(payload.guild_id):
             at = now()
-            self.deletes.extend((message_id, at) for message_id in payload.message_ids)
+            remaining = MAX_QUEUE - len(self.deletes)
+            self.deletes.extend((message_id, at) for message_id in islice(payload.message_ids, remaining))
+            self.trigger_flush(len(self.deletes))
 
     @commands.Cog.listener()
     async def on_raw_typing(self, payload):
         if payload.guild_id and self.tracked(payload.guild_id):
             at = stats.now()
-            self.typing[payload.guild_id, payload.user_id, at.date(), at.hour] += 1
+            key = (payload.guild_id, payload.user_id, at.date(), at.hour)
+            if key in self.typing or len(self.typing) < MAX_QUEUE:
+                self.typing[key] += 1
+            self.trigger_flush(len(self.typing))
 
     async def reaction(self, payload, removed):
         if not payload.guild_id or not self.tracked(payload.guild_id):
             return
-        member = payload.member or self.bot.get_guild(payload.guild_id).get_member(payload.user_id)
+        member = getattr(payload, "member", None) or self.bot.get_guild(payload.guild_id).get_member(payload.user_id)
         if member is not None and member.bot:
             return
         cached = self.bot._connection._get_message(payload.message_id)
@@ -266,9 +309,12 @@ class Telemetry(commands.Cog):
         if current is None:
             return
         status, devices, since = current
-        seconds = (at - since).total_seconds()
-        if seconds > 0:
-            self.presence[user, stats.day_of(at), status, devices] += seconds
+        while since < at:
+            day = stats.day_of(since)
+            midnight = datetime.datetime.combine(day + datetime.timedelta(days=1), datetime.time(), stats.IST)
+            end = min(at, midnight)
+            self.presence[user, day, status, devices] += (end - since).total_seconds()
+            since = end
         self.status[user] = (status, devices, at)
 
     def close_activity(self, key, at):
@@ -391,65 +437,164 @@ class Telemetry(commands.Cog):
         if guild is not None:
             self.end_music(guild.id, str(payload.reason).lower())
 
-    def end_music(self, guild_id, reason):
+    def end_music(self, guild_id, reason, at=None):
         current = self.open_music.pop(guild_id, None)
         if current:
-            self.add("log_music", (*current, now(), reason[:30]))
-
-    # ─── WRITER ─────────────────────────────────────────────
+            self.add("log_music", (*current, at or now(), reason[:30]))
 
     async def flush(self, final=False):
         async with self.lock:
-            if final:
-                at = now()
-                for key in list(self.open_activity):
-                    self.close_activity(key, at)
-                for user in list(self.open_spotify):
-                    self.close_spotify(user, at)
-            for table, rows in list(self.queues.items()):
-                if not rows:
-                    continue
-                self.queues[table] = []
-                columns, suffix = INSERTS[table]
-                try:
-                    await stats.insert_many(f"INSERT INTO {table} ({columns})", rows, suffix)
-                except Exception:
-                    logger.exception("Could not write %s", table)
-                    self.queues[table] = (rows + self.queues[table])[:MAX_QUEUE]
-            batches = []
             at = now()
+            # Keep sessions open across shutdown so a restart does not split them.
             for user in list(self.status):
                 self.credit_status(user, at)
-            if self.presence:
-                rows = [(*key, value) for key, value in self.presence.items()]
-                self.presence.clear()
-                batches.append(("""INSERT INTO presence_daily (user_id, day, status, platforms, seconds)
-                    SELECT * FROM unnest(%s::bigint[], %s::date[], %s::text[], %s::text[], %s::float8[])
-                    ON CONFLICT (user_id, day, status, platforms) DO UPDATE SET
-                    seconds = presence_daily.seconds + EXCLUDED.seconds""",
-                                [list(column) for column in zip(*rows)]))
-            if self.typing:
-                rows = [(*key, value) for key, value in self.typing.items()]
-                self.typing.clear()
-                batches.append(("""INSERT INTO log_typing (guild_id, user_id, day, hour, count)
-                    SELECT * FROM unnest(%s::bigint[], %s::bigint[], %s::date[], %s::smallint[], %s::int[])
-                    ON CONFLICT (guild_id, user_id, day, hour) DO UPDATE SET count = log_typing.count + EXCLUDED.count""",
-                                [list(column) for column in zip(*rows)]))
-            if self.edits:
-                ids, self.edits = self.edits, []
-                batches.append(("""UPDATE log_messages m SET edits = m.edits + e.n
-                    FROM (SELECT id, COUNT(*) n FROM unnest(%s::bigint[]) id GROUP BY id) e
-                    WHERE m.message_id = e.id""", [ids]))
-            if self.deletes:
-                rows, self.deletes = self.deletes, []
-                batches.append(("""UPDATE log_messages m SET deleted_at = d.at
-                    FROM unnest(%s::bigint[], %s::timestamptz[]) d(id, at) WHERE m.message_id = d.id""",
-                                [list(column) for column in zip(*rows)]))
-            for sql, params in batches:
-                try:
-                    await stats.execute(sql, params)
-                except Exception:
-                    logger.exception("Could not write telemetry update")
+            # Snapshot before yielding so updates never overtake their message inserts.
+            queues, self.queues = self.queues, defaultdict(list)
+            presence, self.presence = self.presence, defaultdict(float)
+            typing, self.typing = self.typing, defaultdict(int)
+            edits, self.edits = self.edits, []
+            deletes, self.deletes = self.deletes, []
+            try:
+                for table, rows in list(queues.items()):
+                    if not rows:
+                        del queues[table]
+                        continue
+                    columns, suffix = INSERTS[table]
+                    try:
+                        await stats.insert_many(f"INSERT INTO {table} ({columns})", rows, suffix)
+                    except Exception:
+                        logger.exception("Could not write %s", table)
+                    else:
+                        del queues[table]
+                batches = []
+                if presence:
+                    rows = [(*key, value) for key, value in presence.items()]
+                    batches.append(("presence", """INSERT INTO presence_daily (user_id, day, status, platforms, seconds)
+                        SELECT * FROM unnest(%s::bigint[], %s::date[], %s::text[], %s::text[], %s::float8[])
+                        ON CONFLICT (user_id, day, status, platforms) DO UPDATE SET
+                        seconds = presence_daily.seconds + EXCLUDED.seconds""",
+                                    [list(column) for column in zip(*rows)]))
+                if typing:
+                    rows = [(*key, value) for key, value in typing.items()]
+                    batches.append(("typing", """INSERT INTO log_typing (guild_id, user_id, day, hour, count)
+                        SELECT * FROM unnest(%s::bigint[], %s::bigint[], %s::date[], %s::smallint[], %s::int[])
+                        ON CONFLICT (guild_id, user_id, day, hour) DO UPDATE SET count = log_typing.count + EXCLUDED.count""",
+                                    [list(column) for column in zip(*rows)]))
+                if edits and not queues.get("log_messages"):
+                    batches.append(("edits", """UPDATE log_messages m SET edits = m.edits + e.n
+                        FROM (SELECT id, COUNT(*) n FROM unnest(%s::bigint[]) id GROUP BY id) e
+                        WHERE m.message_id = e.id""", [edits]))
+                if deletes and not queues.get("log_messages"):
+                    batches.append(("deletes", """UPDATE log_messages m SET deleted_at = d.at
+                        FROM (SELECT id, MIN(at) at FROM unnest(%s::bigint[], %s::timestamptz[]) d(id, at)
+                              GROUP BY id) d WHERE m.message_id = d.id""",
+                                    [list(column) for column in zip(*deletes)]))
+                for kind, sql, params in batches:
+                    try:
+                        await stats.execute(sql, params)
+                    except Exception:
+                        logger.exception("Could not write telemetry %s", kind)
+                    else:
+                        if kind == "presence":
+                            presence.clear()
+                        elif kind == "typing":
+                            typing.clear()
+                        elif kind == "edits":
+                            edits.clear()
+                        else:
+                            deletes.clear()
+            finally:
+                for table, rows in queues.items():
+                    self.queues[table] = (rows + self.queues[table])[:MAX_QUEUE]
+                for key, seconds in presence.items():
+                    self.presence[key] += seconds
+                for key, count in typing.items():
+                    self.typing[key] += count
+                self.edits = (edits + self.edits)[:MAX_QUEUE]
+                self.deletes = (deletes + self.deletes)[:MAX_QUEUE]
+                self.save_state(now())
+
+    def save_state(self, at):
+        state = {
+            "saved_at": at, "status": list(self.status.items()), "open_music": list(self.open_music.items()),
+            "open_activity": list(self.open_activity.items()), "open_spotify": list(self.open_spotify.items()),
+            "queues": dict(self.queues), "presence": list(self.presence.items()),
+            "typing": list(self.typing.items()), "edits": self.edits, "deletes": self.deletes}
+        temporary = os.path.splitext(STATE_FILE)[0] + ".tmp"
+        try:
+            with open(temporary, "w", encoding="utf-8") as stream:
+                json.dump(encode(state), stream)
+            os.replace(temporary, STATE_FILE)
+        except OSError:
+            logger.exception("Could not save telemetry state")
+
+    def restore_state(self):
+        try:
+            with open(STATE_FILE, encoding="utf-8") as stream:
+                state = decode(json.load(stream))
+            saved_at = state["saved_at"]
+            fresh = 0 <= (now() - saved_at).total_seconds() <= RESUME_GAP
+            status = {int(user): tuple(value) for user, value in state["status"]}
+            activities = {tuple(key): value for key, value in state["open_activity"]}
+            spotify = {int(user): value for user, value in state["open_spotify"]}
+            queues = {table: [tuple(row) for row in rows] for table, rows in state["queues"].items()}
+            presence = {tuple(key): value for key, value in state["presence"]}
+            typing = {tuple(key): value for key, value in state["typing"]}
+            music = {int(guild): value for guild, value in state["open_music"]}
+            for value in music.values():
+                if len(value) != 8:
+                    raise ValueError("Invalid music state")
+                (saved_at - value[-1]).total_seconds()
+            edits = list(state["edits"])
+            deletes = [tuple(row) for row in state["deletes"]]
+            for user, value in status.items():
+                old_status, devices, since = value
+                (saved_at - since).total_seconds()
+            for key, value in activities.items():
+                user, kind, name = key
+                started, details, activity_state = value
+                (saved_at - started).total_seconds()
+            for value in spotify.values():
+                for field in ("track_id", "title", "artists", "album", "track_seconds", "started", "seen"):
+                    value[field]
+                (saved_at - value["seen"]).total_seconds()
+            for table, rows in queues.items():
+                self.queues[table] = rows + self.queues[table]
+            for key, seconds in presence.items():
+                self.presence[key] += seconds
+            for key, count in typing.items():
+                self.typing[key] += count
+            self.edits = edits + self.edits
+            self.deletes = deletes + self.deletes
+
+            def members(user):
+                return [member for guild in self.bot.guilds if self.tracked(guild.id)
+                        for member in [guild.get_member(user)] if member is not None and not member.bot]
+
+            for user, value in status.items():
+                if fresh and any((str(m.status), platforms(m)) == value[:2] for m in members(user)):
+                    self.status[user] = value
+            for key, value in activities.items():
+                self.open_activity[key] = value
+                if not (fresh and any((key[1], key[2]) == (a.type.name, (a.name or "")[:128])
+                                      for m in members(key[0]) for a in m.activities
+                                      if not isinstance(a, discord.Spotify))):
+                    self.close_activity(key, saved_at)
+            for user, value in spotify.items():
+                self.open_spotify[user] = value
+                if not (fresh and any(isinstance(a, discord.Spotify) and a.track_id == value["track_id"]
+                                      and a.start == value["started"] for m in members(user) for a in m.activities)):
+                    self.close_spotify(user, saved_at)
+            for guild, value in music.items():
+                self.open_music[guild] = value
+                self.end_music(guild, "restart", saved_at)
+            # Persist the consumed snapshot so another restart cannot replay its old sessions.
+            self.save_state(now())
+        except FileNotFoundError:
+            return
+        except Exception:
+            logger.exception("Could not restore telemetry state")
+            return
 
     @tasks.loop(seconds=30)
     async def writer(self):
@@ -458,6 +603,7 @@ class Telemetry(commands.Cog):
     @writer.before_loop
     async def before_writer(self):
         await self.bot.wait_until_ready()
+        self.restore_state()
         self.seed_status()
 
     def seed_status(self):
