@@ -5,6 +5,8 @@ made the old embeds look like embeds. Icons are the bot's own custom emojis, fou
 once at startup. Each one falls back to a standard emoji until its custom version is
 uploaded, so a missing upload never breaks a card.
 """
+import contextlib
+
 import discord
 
 FALLBACK = {
@@ -122,3 +124,19 @@ def stat_row(text, value):
     one column. The pill is a disabled button, so it cannot be pressed."""
     pill = discord.ui.Button(label=str(value)[:80], style=discord.ButtonStyle.secondary, disabled=True)
     return discord.ui.Section(discord.ui.TextDisplay(text), accessory=pill)
+
+
+class QuietView(discord.ui.DesignerView):
+    """A card that never pings. An edit forgets the allowed_mentions the message was sent
+    with, and py-cord's own timeout edit passes none, so every mention would go live."""
+
+    async def on_timeout(self):
+        if not self.disable_on_timeout:
+            return
+        self.disable_all_items()
+        sent = self._message
+        private = not sent or sent.flags.ephemeral or sent.channel.type == discord.ChannelType.private
+        message = self.parent if private else self.message
+        if message:
+            with contextlib.suppress(discord.NotFound, discord.Forbidden):
+                await message.edit(view=self, allowed_mentions=discord.AllowedMentions.none())

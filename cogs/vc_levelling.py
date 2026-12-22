@@ -14,7 +14,7 @@ from PIL import Image, ImageFont, ImageDraw
 from easy_pil import Editor, Canvas, load_image_async
 
 import stats
-from ui import Pager, icon as ui_icon, owner_only, rank_badge, stat_row
+from ui import Pager, QuietView, icon as ui_icon, owner_only, rank_badge, stat_row
 
 
 # ─── DATABASE CONFIG ─────────────────────────────────────────
@@ -157,7 +157,7 @@ def not_started(container, what):
                        "-# Daily voice time is tracked from the new year.")
 
 
-class VcStatsView(discord.ui.DesignerView):
+class VcStatsView(QuietView):
     def __init__(self, owner_id):
         super().__init__(timeout=300, disable_on_timeout=True)
         self.owner_id = owner_id
@@ -270,7 +270,7 @@ class VcBoard:
                            f"-# Level {vc_level_from_xp(xp)}", f"{compact(xp)} XP")
 
 
-class VcBoardView(discord.ui.DesignerView):
+class VcBoardView(QuietView):
     def __init__(self, board, page=0):
         super().__init__(timeout=300)
         page = max(0, min(page, board.pages - 1))
@@ -285,7 +285,7 @@ class VcBoardView(discord.ui.DesignerView):
         container.add_text(footer)
         if board.pages > 1:
             async def turn(interaction, target):
-                await interaction.response.edit_message(view=VcBoardView(board, target))
+                await interaction.response.edit_message(view=VcBoardView(board, target), allowed_mentions=NO_PINGS)
                 self.stop()
             container.add_item(Pager(page, board.pages, board.owner_id, turn,
                                      "Run /vcleaderboard yourself to page through it."))
@@ -823,7 +823,7 @@ class VCLevelling(commands.Cog):
 
         data = await self._get_user_data(user.id)
         if data is None:
-            await ctx.send_followup(f"{user.mention} hasn't spent any time in VC yet!")
+            await ctx.send_followup(f"{user.mention} hasn't spent any time in VC yet!", allowed_mentions=NO_PINGS)
             return
 
         xp = data["vc_xp"]
@@ -844,7 +844,7 @@ class VCLevelling(commands.Cog):
 
         data = await self._get_user_data(user.id)
         if data is None:
-            await ctx.send_followup(f"{user.mention} hasn't spent any time in VC yet!")
+            await ctx.send_followup(f"{user.mention} hasn't spent any time in VC yet!", allowed_mentions=NO_PINGS)
             return
 
         rank = await self._rank_of(data["vc_xp"])
@@ -869,7 +869,7 @@ class VCLevelling(commands.Cog):
             return discord.utils.escape_markdown(person.display_name) if person else "Unknown user"
 
         board = VcBoard([(r[0], r[1]) for r in rows], ctx.author.id, resolve)
-        await ctx.send_followup(view=VcBoardView(board))
+        await ctx.send_followup(view=VcBoardView(board), allowed_mentions=NO_PINGS)
 
 
 def setup(bot):

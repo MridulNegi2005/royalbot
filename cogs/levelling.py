@@ -14,7 +14,7 @@ from PIL import Image, ImageFont, ImageDraw, ImageFilter,ImageOps
 import numpy as np
 import io,requests
 from easy_pil import Editor, Canvas, load_image_async, Font,Text
-from ui import Pager, icon, card, view, compact, rank_badge
+from ui import Pager, QuietView, icon, card, view, compact, rank_badge
 
 # ─── DATABASE CONFIG ─────────────────────────────────────────
 import os
@@ -50,7 +50,7 @@ class BoardData:
         self.rank = rank
 
 
-class BoardView(discord.ui.DesignerView):
+class BoardView(QuietView):
     def __init__(self, data, page=0):
         super().__init__(timeout=180, disable_on_timeout=True)
         total = len(data.pages)
@@ -63,7 +63,7 @@ class BoardView(discord.ui.DesignerView):
         container.add_text(f"-# Page {page + 1} of {total} · your rank #{data.rank}")
         if total > 1:
             async def turn(interaction, target):
-                await interaction.response.edit_message(view=BoardView(data, target))
+                await interaction.response.edit_message(view=BoardView(data, target), allowed_mentions=discord.AllowedMentions.none())
                 self.stop()
             container.add_item(Pager(page, total, data.owner, turn, "Run /leaderboard to page through it yourself."))
         self.add_item(container)
@@ -698,7 +698,7 @@ class levelling(commands.Cog):
                                   f"-# Level {int(0.2*math.sqrt(xp))} · {compact(xp)} XP\n")
             count+=1
             first+=1
-        await ctx.send_followup(view=BoardView(BoardData(desc,ctx.author.id,rank)))
+        await ctx.send_followup(view=BoardView(BoardData(desc,ctx.author.id,rank)), allowed_mentions=discord.AllowedMentions.none())
 
     @Cog.listener("on_message")
     async def on_message(self,message):

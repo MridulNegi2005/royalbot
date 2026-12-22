@@ -11,7 +11,7 @@ import discord
 from discord.ext import commands, tasks
 
 import stats
-from ui import Pager, card, compact, icon, owner_only, rank_badge, stat_row
+from ui import Pager, QuietView, card, compact, icon, owner_only, rank_badge, stat_row
 
 PAGE_SIZE = 10
 # Each aligned row is 3 components and a card may hold 40, so the /game stats list shows 8.
@@ -96,7 +96,7 @@ def not_started(container, what):
                        "-# Daily game time is tracked from the new year.")
 
 
-class GameStatsView(discord.ui.DesignerView):
+class GameStatsView(QuietView):
     """One card with a page picker. build() fetches the data, so the view is made with
     `await GameStatsView.build(...)`."""
 
@@ -222,7 +222,7 @@ class GameStatsView(discord.ui.DesignerView):
         container.add_text(summary + "\n-# Last 7 days, midnight to midnight IST")
 
 
-class TopBoard(discord.ui.DesignerView):
+class TopBoard(QuietView):
     """A ranked list. rows are (id, seconds); resolve turns an id into the label shown."""
 
     def __init__(self, owner_id, title, subtitle, rows, resolve, hint, empty="Nobody has played this yet.", page=0):

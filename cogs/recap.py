@@ -16,6 +16,8 @@ import stats
 from ui import card, icon, rank_badge
 
 NO_PINGS = discord.AllowedMentions.none()
+# Recaps are the one place people should be notified.
+PINGS = discord.AllowedMentions(everyone=False, roles=False, users=True, replied_user=False)
 CHAT_GAP = 15 * 60
 REPLY_WINDOW = 120
 MIN_CHAT_SESSION = (10, 2)
@@ -571,7 +573,7 @@ class Recap(commands.Cog):
                     view, file = await self.build(guild, kind, first, last)
                     if view:
                         extra = {"file": file} if file else {}
-                        await channel.send(view=view, allowed_mentions=NO_PINGS, **extra)
+                        await channel.send(view=view, allowed_mentions=PINGS, **extra)
                 except Exception:
                     logger.exception("Recap %s for %s failed", kind, guild_id)
                     # Free the slot so the next tick tries again.
