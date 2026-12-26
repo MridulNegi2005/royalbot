@@ -6,6 +6,7 @@ import re
 import time
 import os
 import wavelink
+from cogs.infinite_vc import music_blocked
 from ui import icon, card, view
 
 
@@ -504,6 +505,8 @@ class Music(commands.Cog, name="Music"):
 
     @slash_command(description="Searches for the song and plays it if available.")
     async def play(self, ctx, query: Option(str, "Song name or Song/Playlist link from YT or Spotify")):
+        if await music_blocked(ctx):
+            return
         await ctx.defer()
 
         # 1. Check if user is in a voice channel
@@ -579,6 +582,8 @@ class Music(commands.Cog, name="Music"):
 
     @slash_command(description="Joins the VC you are currently in.")
     async def join(self, ctx):
+        if await music_blocked(ctx):
+            return
         if not ctx.author.voice or not ctx.author.voice.channel:
             await ctx.respond("<:call_disconnect:918875403567910933> You are not connected to a Voice Channel.")
             return
@@ -595,6 +600,8 @@ class Music(commands.Cog, name="Music"):
 
     @slash_command(description="Disconnects the bot from VC")
     async def leave(self, ctx):
+        if await music_blocked(ctx):
+            return
         player = self._get_player(ctx)
         if player:
             player.clear_queue()

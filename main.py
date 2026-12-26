@@ -125,6 +125,11 @@ class CosmicBot(commands.Bot):
                         await asyncio.wait_for(cog.flush(final=True), 15)
                     except Exception:
                         pass
+            if (cog := self.get_cog("InfiniteVC")) and cog.channels and self.ws:
+                # Code 1000 drops the bot from voice at once. Any other code keeps it there
+                # for a few minutes, so a restart does not reset the channel's timer.
+                close = self.ws.close
+                self.ws.close = lambda code=4000: close(4000)
         await super().close()
 
 
@@ -314,6 +319,7 @@ try_load_extension("cogs.vc_levelling")
 try_load_extension("cogs.game_stats")
 try_load_extension("cogs.recap")
 try_load_extension("cogs.telemetry")
+try_load_extension("cogs.infinite_vc")
 print('All cogs loaded!')
 @bot.slash_command(description="Check out the response time!")
 async def ping(ctx):

@@ -137,6 +137,8 @@ SCHEMA = [
         channel_id BIGINT, target_id BIGINT, detail TEXT, value DOUBLE PRECISION)""",
     "CREATE INDEX IF NOT EXISTS log_events_kind_at ON log_events (kind, at)",
     "CREATE TABLE IF NOT EXISTS untracked_guilds (guild_id BIGINT PRIMARY KEY)",
+    """CREATE TABLE IF NOT EXISTS infinite_vc (
+        guild_id BIGINT PRIMARY KEY, channel_id BIGINT NOT NULL, since TIMESTAMPTZ NOT NULL DEFAULT now())""",
     """CREATE TABLE IF NOT EXISTS recap_config (
         guild_id BIGINT PRIMARY KEY, channel_id BIGINT NOT NULL)""",
     """CREATE TABLE IF NOT EXISTS recap_log (
